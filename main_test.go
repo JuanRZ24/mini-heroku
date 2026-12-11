@@ -1275,9 +1275,10 @@ func TestArrancarConReintentosSobreLaSecuenciaReal(t *testing.T) {
 // Las semanticas que modela son las de Caddy: un POST sobre un array ANADE AL
 // FINAL y un PUT sobre un indice INSERTA en esa posicion (con la cota
 // idx > len, asi que el indice 0 entra en un array vacio); un PUT sobre una
-// clave la CREA y protesta si ya existe. Modelarlas, y no solo contestar 200,
-// es lo que deja ver en los tests el orden resultante y, con el, si se hubiera
-// elegido el verbo equivocado.
+// clave la CREA y da 409 si la clave ya esta, valga lo que valga, null
+// incluido; un PATCH REEMPLAZA y exige que la clave exista. Modelarlas, y no
+// solo contestar 200, es lo que deja ver en los tests el orden resultante y, con
+// el, si se hubiera elegido el verbo equivocado.
 type caddyFalso struct {
 	// config es el arbol que tiene este Caddy, el mismo que contesta el GET.
 	// Nil es un Caddy sin config cargada, que contesta null.
@@ -1287,9 +1288,10 @@ type caddyFalso struct {
 	// para probar los errores con cuerpo.
 	estado int
 	cuerpo string
-	// configGet, si esta puesta, es lo que contesta el GET en vez de config.
-	// Sirve para montar la carrera: el GET dice que falta algo que ya esta.
-	configGet map[string]any
+	// vistasGet es lo que contestan los GET por orden, y cuando se agota se
+	// contesta config. Sirve para montar la carrera: el primer GET ve una cosa
+	// y el siguiente, despues del 409, ve la de verdad.
+	vistasGet []map[string]any
 	// falloEn hace que una peticion concreta, clavada por "METODO path",
 	// conteste con ese estado y cuerpo. Asi se prueba el error de cada paso
 	// por separado y no solo el de la primera peticion que salga.
@@ -1341,8 +1343,8 @@ func (c *caddyFalso) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		vista := c.config
-		if c.configGet != nil {
-			vista = c.configGet
+		if len(c.vistasGet) > 0 {
+			vista, c.vistasGet = c.vistasGet[0], c.vistasGet[1:]
 		}
 		w.Header().Set("Content-Type", "application/json")
 		// Sin config cargada, Caddy contesta null.
@@ -1453,11 +1455,23 @@ func (c *caddyFalso) aplicarEnClave(metodo string, rutaPadre []string, clave str
 
 	switch metodo {
 	case http.MethodPut:
-		if hay && actual != nil {
+		// 409 en cuanto la clave EXISTE, aunque valga null: el Caddy real mira
+		// si la clave esta, no lo que vale. Modelarlo con "hay && actual !=
+		// nil" dejaba pasar el caso de "routes": null con un 200 que el Caddy
+		// de verdad no da, y el test se quedaba verde con el bug dentro.
+		if hay {
 			// Medido: 409 con este texto, no un 400.
 			return http.StatusConflict, fmt.Sprintf(
 				"[/config/%s] key already exists: %s",
 				strings.Join(append(rutaPadre, clave), "/"), clave)
+		}
+		padre[clave] = valor
+		return 0, ""
+	case http.MethodPatch:
+		// PATCH reemplaza un valor que ya esta, asi que exige que la clave
+		// exista; un null cuenta como que existe.
+		if !hay {
+			return http.StatusBadRequest, fmt.Sprintf("unknown object: %s", clave)
 		}
 		padre[clave] = valor
 		return 0, ""
@@ -1582,6 +1596,24 @@ func configSinRutas() map[string]any {
 		"servers": map[string]any{servidorCaddyPorDefecto: map[string]any{
 			"listen": []any{":443"},
 		}},
+	}}}
+}
+
+// configRoutesNull es srv0 con la clave routes puesta y valiendo null: la clave
+// existe, asi que crearla da 409, y el array sigue sin estar.
+func configRoutesNull() map[string]any {
+	return map[string]any{"apps": map[string]any{"http": map[string]any{
+		"servers": map[string]any{servidorCaddyPorDefecto: map[string]any{
+			"listen": []any{"127.0.0.1:18443"},
+			"routes": nil,
+		}},
+	}}}
+}
+
+// configServidorRaro es srv0 existiendo y sin ser un objeto.
+func configServidorRaro() map[string]any {
+	return map[string]any{"apps": map[string]any{"http": map[string]any{
+		"servers": map[string]any{servidorCaddyPorDefecto: "ni idea"},
 	}}}
 }
 
@@ -2337,6 +2369,14 @@ func TestPublicarRutaAseguraLaFormaAntesDeInsertar(t *testing.T) {
 			cuerpoCreacion: "[]",
 		},
 		{
+			// La clave existe y vale null: crearla daria 409 y no arreglaria
+			// nada, asi que se reemplaza el valor con PATCH.
+			nombre:         "routes es null: se reemplaza el valor con PATCH",
+			config:         func(*testing.T) map[string]any { return configRoutesNull() },
+			secuencia:      []string{"GET /config/", "PATCH " + rutasDeSrv0, "PUT " + rutasDeSrv0 + "/0"},
+			cuerpoCreacion: "[]",
+		},
+		{
 			nombre:         "sin srv0: se crea el servidor con su array vacio",
 			config:         func(*testing.T) map[string]any { return configSinServidor() },
 			secuencia:      []string{"GET /config/", "PUT " + servidorDeSrv0, "PUT " + rutasDeSrv0 + "/0"},
@@ -2353,6 +2393,9 @@ func TestPublicarRutaAseguraLaFormaAntesDeInsertar(t *testing.T) {
 	for _, c := range casos {
 		t.Run(c.nombre, func(t *testing.T) {
 			falso, caddy := caddyDePrueba(t, c.config(t))
+			// El aviso de crear el servidor tiene sus propios tests; aqui solo
+			// ensuciaria la salida.
+			caddy.avisos = io.Discard
 
 			if err := caddy.publicarRutaAntesDelRespaldo(
 				rutaDeApp("app", "app.juanrz24.dev", "127.0.0.1:49213")); err != nil {
@@ -2465,40 +2508,47 @@ func TestPutDirectoSobreRoutesAusenteDaUn500YNoTocaLaConfig(t *testing.T) {
 	}
 }
 
-// Medido: el PUT que crea el servidor da 200 la primera vez y 409 la segunda.
-// Si entre el GET y la creacion se ha colado otro deploy, la forma ya esta, que
-// es lo unico que se queria: el 409 es exito.
-func TestPublicarRutaTrataEl409ComoExito(t *testing.T) {
+// Un 409 al crear no se da por bueno: dice que la clave estaba, no que tenga
+// la forma que hace falta. Asi que se vuelve a leer la config y se reclasifica.
+// Si fue una carrera con otro deploy, la segunda lectura ya ve el array y el
+// deploy sale bien; lo que no puede pasar es seguir adelante dando la forma por
+// hecha, que es lo que dejaba "routes": null cayendo en el 500 de RouteList.
+func TestPublicarRutaReleeLaConfigSiHay409(t *testing.T) {
 	casos := []struct {
 		nombre    string
-		real      func(*testing.T) map[string]any
 		vista     map[string]any
 		secuencia []string
 	}{
 		{
-			nombre:    "el servidor ya lo creo otro deploy",
-			real:      func(t *testing.T) map[string]any { return configConRutas(t) },
-			vista:     configSinServidor(),
-			secuencia: []string{"GET /config/", "PUT " + servidorDeSrv0, "PUT " + rutasDeSrv0 + "/0"},
+			nombre: "el servidor lo creo otro deploy entre el GET y el PUT",
+			vista:  configSinServidor(),
+			secuencia: []string{
+				"GET /config/", "PUT " + servidorDeSrv0,
+				"GET /config/", "PUT " + rutasDeSrv0 + "/0",
+			},
 		},
 		{
-			nombre:    "el array de rutas ya lo creo otro deploy",
-			real:      func(t *testing.T) map[string]any { return configConRutas(t) },
-			vista:     configSinRutas(),
-			secuencia: []string{"GET /config/", "PUT " + rutasDeSrv0, "PUT " + rutasDeSrv0 + "/0"},
+			nombre: "el array de rutas lo creo otro deploy",
+			vista:  configSinRutas(),
+			secuencia: []string{
+				"GET /config/", "PUT " + rutasDeSrv0,
+				"GET /config/", "PUT " + rutasDeSrv0 + "/0",
+			},
 		},
 	}
 
 	for _, c := range casos {
 		t.Run(c.nombre, func(t *testing.T) {
-			falso, caddy := caddyDePrueba(t, c.real(t))
-			// El GET ve una config vieja; el arbol de verdad ya tiene la clave,
-			// asi que el PUT de creacion choca con un 409.
-			falso.configGet = c.vista
+			falso, caddy := caddyDePrueba(t, configConRutas(t))
+			caddy.avisos = io.Discard
+			// El primer GET ve una config vieja; el arbol de verdad ya tiene la
+			// clave, asi que el PUT de creacion choca con un 409. El segundo
+			// GET ya ve la de verdad.
+			falso.vistasGet = []map[string]any{c.vista}
 
 			if err := caddy.publicarRutaAntesDelRespaldo(
 				rutaDeApp("app", "app.juanrz24.dev", "127.0.0.1:49213")); err != nil {
-				t.Fatalf("un 409 al crear es exito, no fallo: %v", err)
+				t.Fatalf("tras releer, la carrera deberia acabar bien: %v", err)
 			}
 			if !iguales(falso.secuencia(), c.secuencia) {
 				t.Fatalf("secuencia = %v, se esperaba %v", falso.secuencia(), c.secuencia)
@@ -2507,6 +2557,130 @@ func TestPublicarRutaTrataEl409ComoExito(t *testing.T) {
 				t.Errorf("ids = %v, se esperaba [mh-app]", ids)
 			}
 		})
+	}
+}
+
+// El caso de "routes": null entero, medido contra el Caddy real: la clave
+// existe, el PUT de creacion daria 409 y el array seguiria sin estar. Con el
+// PATCH queda en [] y la insercion funciona.
+func TestPublicarRutaConRoutesNull(t *testing.T) {
+	falso, caddy := caddyDePrueba(t, configRoutesNull())
+
+	if err := caddy.publicarRutaAntesDelRespaldo(
+		rutaDeApp("app", "app.juanrz24.dev", "127.0.0.1:49213")); err != nil {
+		t.Fatalf("con routes null el deploy deberia salir bien: %v", err)
+	}
+
+	quiero := []string{"GET /config/", "PATCH " + rutasDeSrv0, "PUT " + rutasDeSrv0 + "/0"}
+	if !iguales(falso.secuencia(), quiero) {
+		t.Fatalf("secuencia = %v, se esperaba %v", falso.secuencia(), quiero)
+	}
+	// Y routes acaba siendo un array de verdad, no un objeto ni un null.
+	if ids := falso.ids(t); len(ids) != 1 || ids[0] != "mh-app" {
+		t.Errorf("ids = %v, se esperaba [mh-app]", ids)
+	}
+}
+
+// Y el PUT a pelo sobre routes/0 con routes: null se cae con el mismo 500
+// criptico: es el estado que la primera version de la guarda no arreglaba.
+func TestPutDirectoConRoutesNullDaUn500(t *testing.T) {
+	_, caddy := caddyDePrueba(t, configRoutesNull())
+
+	cuerpo, err := json.Marshal(rutaDeApp("app", "app.juanrz24.dev", "127.0.0.1:49213"))
+	if err != nil {
+		t.Fatalf("Marshal dio error: %v", err)
+	}
+	req, err := http.NewRequest(http.MethodPut, caddy.urlInsertarAlPrincipio(), bytes.NewReader(cuerpo))
+	if err != nil {
+		t.Fatalf("NewRequest dio error: %v", err)
+	}
+	resp, err := clienteHTTP.Do(req)
+	if err != nil {
+		t.Fatalf("PUT dio error: %v", err)
+	}
+	defer resp.Body.Close()
+	crudo, _ := io.ReadAll(resp.Body)
+
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Errorf("estado = %d, se esperaba 500", resp.StatusCode)
+	}
+	if !strings.Contains(string(crudo), "caddyhttp.RouteList") {
+		t.Errorf("cuerpo = %s, se esperaba el error de RouteList", crudo)
+	}
+}
+
+// Un PUT sobre una clave que existe da 409 aunque valga null: el Caddy real
+// mira si la clave esta, no lo que vale. Si el doble contestara 200 aqui, el
+// caso de routes null se quedaria verde con el bug dentro.
+func TestElFalsoDa409SobreUnaClaveQueValeNull(t *testing.T) {
+	_, caddy := caddyDePrueba(t, configRoutesNull())
+
+	req, err := http.NewRequest(http.MethodPut, caddy.urlRutas(), strings.NewReader("[]"))
+	if err != nil {
+		t.Fatalf("NewRequest dio error: %v", err)
+	}
+	resp, err := clienteHTTP.Do(req)
+	if err != nil {
+		t.Fatalf("PUT dio error: %v", err)
+	}
+	defer resp.Body.Close()
+	crudo, _ := io.ReadAll(resp.Body)
+
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("estado = %d, se esperaba 409 sobre una clave que ya existe", resp.StatusCode)
+	}
+	if !strings.Contains(string(crudo), "key already exists") {
+		t.Errorf("cuerpo = %s, se esperaba el 409 de key already exists", crudo)
+	}
+}
+
+// Un servidor que existe y no es un objeto acaba en el mensaje de forma
+// inesperada, no en un "invalid traversal path" al insertar.
+func TestPublicarRutaConServidorQueNoEsObjeto(t *testing.T) {
+	falso, caddy := caddyDePrueba(t, configServidorRaro())
+
+	err := caddy.publicarRutaAntesDelRespaldo(rutaDeApp("app", "app.juanrz24.dev", "127.0.0.1:1"))
+	if err == nil {
+		t.Fatal("un servidor que no es un objeto deberia parar el deploy")
+	}
+	for _, trozo := range []string{"forma inesperada", "una cadena", "en vez de un objeto",
+		"no va a escribir encima", "servers/" + servidorCaddyPorDefecto} {
+		if !strings.Contains(err.Error(), trozo) {
+			t.Errorf("error = %q, deberia contener %q", err, trozo)
+		}
+	}
+	// Y no se escribe nada: ni se intenta crear el servidor.
+	if quiero := []string{"GET /config/"}; !iguales(falso.secuencia(), quiero) {
+		t.Errorf("secuencia = %v, se esperaba solo %v", falso.secuencia(), quiero)
+	}
+}
+
+// Si la config cambia cada vez que se lee, la guarda se rinde con un mensaje
+// que lo dice, en vez de dar vueltas sin fin.
+func TestPublicarRutaSeRindeSiLaFormaNoSeEstabiliza(t *testing.T) {
+	falso, caddy := caddyDePrueba(t, configConRutas(t))
+	caddy.avisos = io.Discard
+	// Todos los GET ven que falta el array; el arbol de verdad lo tiene, asi
+	// que cada PUT de creacion choca con un 409.
+	falso.vistasGet = []map[string]any{
+		configSinRutas(), configSinRutas(), configSinRutas(), configSinRutas(),
+	}
+
+	err := caddy.publicarRutaAntesDelRespaldo(rutaDeApp("app", "app.juanrz24.dev", "127.0.0.1:1"))
+	if err == nil {
+		t.Fatal("si la forma no se estabiliza, habria que parar")
+	}
+	if !strings.Contains(err.Error(), "lecturas de la config") {
+		t.Errorf("error = %q, deberia decir que no se estabilizo", err)
+	}
+	// Tres lecturas, dos intentos de arreglo, y nunca el PUT del indice 0.
+	quiero := []string{
+		"GET /config/", "PUT " + rutasDeSrv0,
+		"GET /config/", "PUT " + rutasDeSrv0,
+		"GET /config/",
+	}
+	if !iguales(falso.secuencia(), quiero) {
+		t.Errorf("secuencia = %v, se esperaba %v", falso.secuencia(), quiero)
 	}
 }
 
@@ -2603,6 +2777,25 @@ func TestServidorCaddyConfigurable(t *testing.T) {
 }
 
 func TestServidorCaddyDeLaVariableYRechazos(t *testing.T) {
+	t.Run("acepta los que valen", func(t *testing.T) {
+		for _, bueno := range []string{"srv0", "srv12", "mi-servidor", "mi_servidor", "a"} {
+			if err := comprobarServidorCaddy(bueno); err != nil {
+				t.Errorf("comprobarServidorCaddy(%q) dio error: %v", bueno, err)
+			}
+		}
+	})
+
+	// La funcion rechaza todo lo que no este en la lista blanca. Por la bandera
+	// algunos no llegan, porque resolverAjuste recorta los espacios antes.
+	t.Run("la funcion rechaza lo de fuera de la lista blanca", func(t *testing.T) {
+		for _, malo := range []string{"", "..", ".", "srv0/routes", "srv 0", "a#b", "a?b",
+			"srv0.", "a:b", "a%2Fb", "SRV0", "srv0@casa", "srv0" + "\n", "srv0" + "\t"} {
+			if err := comprobarServidorCaddy(malo); err == nil {
+				t.Errorf("comprobarServidorCaddy(%q) no dio error", malo)
+			}
+		}
+	})
+
 	t.Run("de la variable", func(t *testing.T) {
 		limpiarEntornoMH(t)
 		t.Setenv(envServidorCaddy, "srv7")
@@ -2629,7 +2822,10 @@ func TestServidorCaddyDeLaVariableYRechazos(t *testing.T) {
 
 	// El nombre va metido en la URL de la API: con una barra dentro, la
 	// peticion iria a otro sitio.
-	for _, malo := range []string{"", "srv0/routes", "srv 0", "a#b", "a?b"} {
+	// Lista blanca: ".." es el que importa, porque un path con ".." se
+	// normaliza en vez de rechazarse y la escritura acabaria en otro sitio.
+	for _, malo := range []string{"", "..", ".", "srv0/routes", "srv 0", "a#b", "a?b",
+		"srv0.", "a:b", "a%2Fb", "SRV0"} {
 		t.Run("rechaza "+malo, func(t *testing.T) {
 			limpiarEntornoMH(t)
 			t.Setenv(envServidorCaddy, "")
@@ -2681,7 +2877,7 @@ func TestFormaDeLasRutas(t *testing.T) {
 	}{
 		{"array vacio", conRoutes([]any{}), rutasListas},
 		{"array con cosas", conRoutes([]any{map[string]any{}}), rutasListas},
-		{"routes null", conRoutes(nil), rutasSinClave},
+		{"routes null", conRoutes(nil), rutasNull},
 		{"routes objeto", conRoutes(map[string]any{"0": map[string]any{}}), rutasRaras},
 		{"routes cadena", conRoutes("x"), rutasRaras},
 		{"sin la clave routes", configSinRutas(), rutasSinClave},
@@ -2689,8 +2885,11 @@ func TestFormaDeLasRutas(t *testing.T) {
 		{"sin config", nil, rutasSinServidor},
 		{"sin apps", map[string]any{}, rutasSinServidor},
 		{"apps no es objeto", map[string]any{"apps": "x"}, rutasSinServidor},
-		{"srv0 no es objeto", map[string]any{"apps": map[string]any{"http": map[string]any{
-			"servers": map[string]any{servidorCaddyPorDefecto: "x"}}}}, rutasSinServidor},
+		{"srv0 no es objeto", configServidorRaro(), servidorRaro},
+		{"srv0 es un numero", map[string]any{"apps": map[string]any{"http": map[string]any{
+			"servers": map[string]any{servidorCaddyPorDefecto: 7.0}}}}, servidorRaro},
+		{"srv0 null cuenta como que no esta", map[string]any{"apps": map[string]any{"http": map[string]any{
+			"servers": map[string]any{servidorCaddyPorDefecto: nil}}}}, rutasSinServidor},
 	}
 
 	for _, c := range casos {

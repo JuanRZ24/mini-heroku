@@ -424,14 +424,21 @@ func comprobarDominioBase(base string) error {
 }
 
 // comprobarServidorCaddy comprueba el nombre del servidor, que va metido en la
-// URL de la API admin: con una barra o un espacio dentro, la peticion iria a
-// otro sitio.
+// URL de la API admin. Es lista BLANCA, no lista negra de los caracteres que se
+// nos ocurran: medido, un ".." dentro del path no se rechaza, se normaliza
+// (GET .../servers/../servers/srv0/routes contesta 200), asi que un
+// --caddy-server ".." escribiria en .../http/routes/0, que es otro sitio. Con
+// lista blanca no hace falta acertar la lista de lo que mueve una URL.
 func comprobarServidorCaddy(servidor string) error {
 	if servidor == "" {
 		return errors.New("--caddy-server esta vacio: hace falta el nombre del servidor http de Caddy")
 	}
-	if strings.ContainsAny(servidor, "/? #") {
-		return fmt.Errorf("el servidor de Caddy %q no vale: no puede llevar barras, espacios, ? ni #", servidor)
+	for _, c := range servidor {
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' && c != '_' {
+			return fmt.Errorf("el servidor de Caddy %q no vale: el caracter %q no esta permitido, "+
+				"solo a-z, 0-9, '-' y '_' (es un nombre que va dentro de la URL de la API admin)",
+				servidor, c)
+		}
 	}
 	return nil
 }
@@ -972,20 +979,80 @@ func (c clienteCaddy) publicarRutaAntesDelRespaldo(ruta rutaCaddy) error {
 // que es el caso del array vacio (la cota es idx > len, asi que con un array de
 // 0 elementos el indice 0 entra bien).
 func (c clienteCaddy) asegurarFormaDeLasRutas() error {
-	config, err := c.leerConfig()
-	if err != nil {
-		return err
-	}
+	// Se lee, se clasifica y se arregla; y si al arreglar sale un 409 se
+	// vuelve a leer en vez de dar la forma por hecha. Un 409 significa
+	// exactamente que la clave si estaba, o sea que la forma no era la que
+	// dijo el GET: puede ser una carrera con otro deploy, o algo que el
+	// clasificador no supo ver. En los dos casos lo correcto es releer y
+	// reclasificar, nunca seguir adelante como si se hubiera creado.
+	for intento := 1; ; intento++ {
+		config, err := c.leerConfig()
+		if err != nil {
+			return err
+		}
 
-	switch forma, rutas := formaDeLasRutas(config, c.servidor); forma {
-	case rutasListas:
-		// routes ya es un array, vacio o no: no se toca nada.
-		return nil
+		forma, valor := formaDeLasRutas(config, c.servidor)
+		switch forma {
+		case rutasListas:
+			// routes ya es un array, vacio o no: no se toca nada.
+			return nil
+
+		case rutasRaras:
+			// routes esta, pero no es un array ni un null. Aqui no se escribe
+			// encima: una config con esa forma la ha puesto algo o alguien, y
+			// machacarla seria peor que parar.
+			return errorFormaInesperada(
+				fmt.Sprintf("apps/http/servers/%s/routes", c.servidor), valor, "un array")
+
+		case servidorRaro:
+			// El servidor esta y no es un objeto. Tampoco se escribe encima, y
+			// el mensaje nombra el servidor, que es donde esta el problema.
+			return errorFormaInesperada(
+				fmt.Sprintf("apps/http/servers/%s", c.servidor), valor, "un objeto")
+		}
+
+		if intento >= intentosForma {
+			return fmt.Errorf("no se pudo dejar apps/http/servers/%s/routes como un array "+
+				"en %d lecturas de la config: algo la esta cambiando a la vez", c.servidor, intentosForma)
+		}
+
+		err = c.arreglarForma(forma)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, errYaExiste) {
+			return err
+		}
+		// 409: la clave estaba. Se relee y se vuelve a clasificar.
+	}
+}
+
+// intentosForma es cuantas veces se lee la config antes de rendirse. Con dos
+// sobra para la carrera normal; la tercera es para no dar vueltas sin fin si
+// algo esta tocando la config a la vez.
+const intentosForma = 3
+
+// arreglarForma hace la escritura que le falta a cada estado. No decide nada
+// mas: si sale un 409, el que llama vuelve a leer.
+func (c clienteCaddy) arreglarForma(forma formaRutas) error {
+	switch forma {
+	case rutasNull:
+		// La clave routes existe y vale null. Crearla no vale: el PUT contesta
+		// 409 "key already exists" porque la clave SI esta, solo que con un
+		// null dentro, y entonces no se arregla nada y la insercion se cae con
+		// el 500 de RouteList. Hay que REEMPLAZAR el valor.
+		//
+		// El verbo es PATCH, que es el honesto: PATCH exige que la clave
+		// exista, que es justo lo que acaba de decir el GET. Medido contra
+		// Caddy 2.10.0 con "routes": null: PATCH .../routes con [] da 200 y
+		// deja routes en []. Un POST tambien, pero POST crea o reemplaza sin
+		// mirar, asi que diria menos de lo que sabemos.
+		return c.escribir(http.MethodPatch, c.urlRutas(), []rutaCaddy{}, "el array de rutas vacio")
 
 	case rutasSinClave:
-		// El servidor existe pero no tiene routes: se crea el array VACIO, y
-		// la insercion de despues ya se hace sobre un array de verdad.
-		return c.crear(c.urlRutas(), []rutaCaddy{}, "el array de rutas vacio")
+		// El servidor existe y no tiene routes: se crea el array VACIO, y la
+		// insercion de despues ya se hace sobre un array de verdad.
+		return c.escribir(http.MethodPut, c.urlRutas(), []rutaCaddy{}, "el array de rutas vacio")
 
 	case rutasSinServidor:
 		// No hay servidor (ni, puede ser, ninguno de los mapas de encima). Se
@@ -993,28 +1060,37 @@ func (c clienteCaddy) asegurarFormaDeLasRutas() error {
 		// servers) son objetos en la config de Caddy, asi que crearlos como
 		// mapas es lo correcto; el unico que tiene que ser array es routes, y
 		// va explicito.
+		if err := c.escribir(http.MethodPut, c.urlServidor(),
+			servidorHTTPCaddy{Routes: []rutaCaddy{}}, "el servidor "+c.servidor); err != nil {
+			return err
+		}
+		// El aviso va despues de crearlo de verdad, no antes: si el PUT hubiera
+		// dado 409 no lo habriamos creado nosotros y avisar seria mentir.
 		//
 		// Un servidor creado aqui no escucha en ningun sitio: mh no inventa
-		// listen. Si el Caddy del homelab llama a su servidor de otra forma
-		// (un Caddyfile con sitios en puertos distintos da srv1, srv2...),
-		// esto no falla diciendo que no existe, lo crea, y el deploy pareceria
-		// haber ido bien con la ruta colgada de un servidor que no sirve nada.
-		// Por eso se avisa y por eso el nombre es configurable.
+		// listen. Caddy acepta el servidor asi (la config carga con 200 sin
+		// queja), pero si el Caddy del homelab llama a su servidor de otra
+		// forma (un Caddyfile con sitios en puertos distintos da srv1,
+		// srv2...), esto no falla diciendo que no existe, lo crea, y el deploy
+		// pareceria haber ido bien con la ruta colgada de un servidor que no
+		// sirve nada. Por eso se avisa y por eso el nombre es configurable.
 		c.avisar("no habia servidor %q en la config de Caddy y se ha creado sin listen: "+
 			"no servira nada hasta que la config de Caddy diga por donde escucha. "+
 			"Si tu servidor se llama de otra forma, pasalo con --caddy-server o %s",
 			c.servidor, envServidorCaddy)
-		return c.crear(c.urlServidor(),
-			servidorHTTPCaddy{Routes: []rutaCaddy{}}, "el servidor "+c.servidor)
+		return nil
 
 	default:
-		// routes esta, pero no es un array. Aqui no se escribe encima: una
-		// config con esa forma la ha puesto algo o alguien, y machacarla seria
-		// peor que parar.
-		return fmt.Errorf("la config de Caddy tiene apps/http/servers/%s/routes con una forma "+
-			"inesperada (%s en vez de un array): mh no va a escribir encima, "+
-			"revisa la config antes de desplegar", c.servidor, tipoJSON(rutas))
+		// rutasListas, rutasRaras y servidorRaro los resuelve el que llama.
+		return fmt.Errorf("no hay nada que arreglar para la forma %d", forma)
 	}
+}
+
+// errorFormaInesperada es el error de una config que mh no va a tocar.
+func errorFormaInesperada(donde string, valor any, seEsperaba string) error {
+	return fmt.Errorf("la config de Caddy tiene %s con una forma inesperada (%s en vez de %s): "+
+		"mh no va a escribir encima, revisa la config antes de desplegar",
+		donde, tipoJSON(valor), seEsperaba)
 }
 
 // formaRutas es en que estado esta el array de rutas en la config que se acaba
@@ -1024,28 +1100,42 @@ type formaRutas int
 const (
 	rutasListas      formaRutas = iota // routes existe y es un array
 	rutasSinClave                      // el servidor existe y no tiene routes
+	rutasNull                          // la clave routes existe y vale null
 	rutasSinServidor                   // el servidor no existe
-	rutasRaras                         // routes existe y no es un array
+	rutasRaras                         // routes existe y no es un array ni null
+	servidorRaro                       // el servidor existe y no es un objeto
 )
 
 // formaDeLasRutas mira la config leida, sin preguntarle nada mas a Caddy.
-// Devuelve tambien lo que habia en routes, que es lo que se nombra en el error
+// Devuelve tambien el valor que estorba, que es lo que se nombra en el error
 // cuando la forma no es la esperada.
+//
+// null tiene estado propio, y no vale meterlo con "no esta": la clave existe,
+// asi que crearla da 409 y hay que reemplazar su valor. Y un servidor que
+// existe sin ser un objeto tampoco es "no esta": si se tratara como ausente, el
+// PUT daria 409 y la insercion acabaria fallando con un "invalid traversal
+// path" en vez de con el mensaje de forma inesperada.
 func formaDeLasRutas(config map[string]any, servidor string) (formaRutas, any) {
 	servidores, ok := mapaEn(config, "apps", "http", "servers")
 	if !ok {
 		return rutasSinServidor, nil
 	}
-	srv, ok := servidores[servidor].(map[string]any)
-	if !ok {
+
+	crudo, hayServidor := servidores[servidor]
+	if !hayServidor || crudo == nil {
 		return rutasSinServidor, nil
 	}
+	srv, ok := crudo.(map[string]any)
+	if !ok {
+		return servidorRaro, crudo
+	}
 
-	rutas, hay := srv["routes"]
-	// Un null explicito cuenta como que no esta: tampoco se puede insertar en
-	// el indice 0 de un null.
-	if !hay || rutas == nil {
+	rutas, hayRutas := srv["routes"]
+	switch {
+	case !hayRutas:
 		return rutasSinClave, nil
+	case rutas == nil:
+		return rutasNull, nil
 	}
 	if _, esArray := rutas.([]any); esArray {
 		return rutasListas, rutas
@@ -1140,24 +1230,14 @@ func (c clienteCaddy) leerConfig() (map[string]any, error) {
 	return config, nil
 }
 
-// crear hace el PUT que crea una clave que no estaba, y se da por contento si
-// Caddy contesta 409.
+// errYaExiste marca el 409 de Caddy ("key already exists"), para que
+// asegurarFormaDeLasRutas pueda distinguirlo sin mirar el texto del mensaje.
 //
-// El 409 es "key already exists" (medido: PUT sobre .../servers/srv0 da 200 la
-// primera vez y 409 con {"error":"[...] key already exists: srv0"} la segunda).
-// Entre el GET que dijo que faltaba y este PUT puede haberla creado otro
-// deploy, y en ese caso la forma ya esta, que es lo unico que se queria: tratar
-// eso como un fallo seria inventarse un error donde no hay ninguno.
-func (c clienteCaddy) crear(url string, cuerpo any, queEs string) error {
-	err := c.escribir(http.MethodPut, url, cuerpo, queEs)
-	if err != nil && errors.Is(err, errYaExiste) {
-		return nil
-	}
-	return err
-}
-
-// errYaExiste marca el 409 de Caddy, para que crear pueda distinguirlo sin
-// mirar el texto del mensaje.
+// Medido: PUT sobre .../servers/srv0 da 200 la primera vez y 409 con
+// {"error":"[...] key already exists: srv0"} la segunda. Un 409 NO se da por
+// bueno: solo dice que la clave estaba, no que tenga la forma que hace falta
+// (con "routes": null la clave existe y el array sigue sin estar), asi que
+// obliga a releer y reclasificar.
 var errYaExiste = errors.New("la clave ya existe en la config de Caddy")
 
 // escribir manda un cuerpo JSON a la API admin. queEs es como se nombra lo que
