@@ -542,6 +542,63 @@ func TestEsPuertoOcupado(t *testing.T) {
 	if esPuertoOcupado(nil) {
 		t.Error("esPuertoOcupado(nil) = true, se esperaba false")
 	}
+
+	// Un error marcado como no reintentable no cuenta como puerto ocupado,
+	// aunque su texto lo parezca.
+	marcado := errorNoReintentable{errors.New("port is already allocated")}
+	if esPuertoOcupado(marcado) {
+		t.Error("esPuertoOcupado(errorNoReintentable{...}) = true, se esperaba false")
+	}
+	if !strings.Contains(marcado.Error(), "port is already allocated") {
+		t.Errorf("errorNoReintentable.Error() = %q, deberia conservar el texto original", marcado)
+	}
+	if !errors.Is(marcado, marcado.err) {
+		t.Error("errorNoReintentable deberia desenvolver al error original")
+	}
+}
+
+// Si no se pudo borrar el contenedor del intento fallido, no se reintenta:
+// cada vuelta mas dejaria otro contenedor creado y sin borrar.
+func TestArrancarConReintentosNoReintentaSiFallaLaLimpieza(t *testing.T) {
+	intentos := 0
+	_, _, err := arrancarConReintentos(5,
+		func() (int, error) { return 40000, nil },
+		func(p int) (string, error) {
+			intentos++
+			return "", errorNoReintentable{errors.New(
+				"docker start abc123456789 fallo: port is already allocated " +
+					"(y no se pudo borrar el contenedor, no se reintenta: docker rm fallo)")}
+		},
+	)
+	if err == nil {
+		t.Fatal("se esperaba un error")
+	}
+	if intentos != 1 {
+		t.Errorf("intentos = %d, se esperaba 1: sin limpieza no se reintenta", intentos)
+	}
+}
+
+// El mensaje de agotamiento no debe afirmar que el puerto estuviera ocupado:
+// "ports are not available" entra en el reintento sin probarlo por si solo.
+func TestArrancarConReintentosMensajeDeAgotamientoNoAfirmaOcupado(t *testing.T) {
+	_, _, err := arrancarConReintentos(3,
+		func() (int, error) { return 40000, nil },
+		func(p int) (string, error) {
+			return "", errors.New("Ports are not available: exposing port TCP 127.0.0.1:40000")
+		},
+	)
+	if err == nil {
+		t.Fatal("se esperaba un error")
+	}
+	if strings.Contains(err.Error(), "se ocupo") {
+		t.Errorf("error = %q, no deberia afirmar que el puerto se ocupo", err)
+	}
+	if !strings.Contains(err.Error(), "3 intentos") {
+		t.Errorf("error = %q, deberia nombrar el limite de intentos", err)
+	}
+	if !strings.Contains(err.Error(), "Ports are not available") {
+		t.Errorf("error = %q, deberia conservar el ultimo error de Docker", err)
+	}
 }
 
 // --- varios -------------------------------------------------------------

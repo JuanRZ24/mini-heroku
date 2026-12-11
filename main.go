@@ -343,8 +343,10 @@ func arrancarConReintentos(
 		ultimo = err
 	}
 
-	return "", 0, fmt.Errorf("no se pudo publicar el puerto del host en %d intentos, "+
-		"se ocupo cada vez; el ultimo error fue: %w", intentos, ultimo)
+	// No se afirma que el puerto estuviera ocupado: "ports are not available"
+	// entra en el reintento sin probar por si solo que lo estuviera.
+	return "", 0, fmt.Errorf("no se pudo publicar el puerto del host en %d intentos; "+
+		"el ultimo error fue: %w", intentos, ultimo)
 }
 
 // marcasPuertoOcupado son los textos con los que Docker dice que no pudo coger
@@ -368,6 +370,16 @@ var marcasSinPermiso = []string{
 	"operation not permitted",
 }
 
+// errorNoReintentable envuelve un fallo que no se debe reintentar aunque su
+// texto parezca de puerto ocupado. Se usa cuando no se pudo borrar el
+// contenedor del intento fallido: reintentar ahi dejaria un contenedor muerto
+// detras en cada vuelta.
+type errorNoReintentable struct{ err error }
+
+func (e errorNoReintentable) Error() string { return e.err.Error() }
+
+func (e errorNoReintentable) Unwrap() error { return e.err }
+
 // esPuertoOcupado reconoce el error de Docker cuando el puerto del host ya
 // esta cogido; cualquier otro fallo, los de permisos incluidos, no se
 // reintenta.
@@ -375,6 +387,12 @@ func esPuertoOcupado(err error) bool {
 	if err == nil {
 		return false
 	}
+
+	var noReintentable errorNoReintentable
+	if errors.As(err, &noReintentable) {
+		return false
+	}
+
 	texto := strings.ToLower(err.Error())
 
 	for _, m := range marcasSinPermiso {
@@ -426,8 +444,11 @@ func dockerCrearYArrancar(imagen string, puertoHost int, puertoContenedor puerto
 		// El contenedor existe aunque no haya arrancado: si no se borra, cada
 		// reintento deja uno muerto por ahi.
 		if errBorrado := dockerBorrar(id); errBorrado != nil {
-			return "", fmt.Errorf("docker start %s fallo: %w (y no se pudo borrar el contenedor: %v)",
-				idCorto(id), err, errBorrado)
+			// Sin limpieza no se reintenta: cada vuelta mas dejaria otro
+			// contenedor creado y sin borrar.
+			return "", errorNoReintentable{fmt.Errorf(
+				"docker start %s fallo: %w (y no se pudo borrar el contenedor, no se reintenta: %v)",
+				idCorto(id), err, errBorrado)}
 		}
 		return "", fmt.Errorf("docker start con -p %s fallo: %w", publicacion, err)
 	}
