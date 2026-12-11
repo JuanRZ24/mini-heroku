@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"syscall"
@@ -411,53 +414,129 @@ func esDireccionEnUso(err error) bool {
 	return errors.As(err, &errno) && errno == wsaEAddrInUse
 }
 
-func TestPuertoLibre(t *testing.T) {
-	// puertoLibre suelta el puerto antes de devolverlo, asi que otro proceso
-	// puede cogerlo justo antes de que lo reusemos aqui. Esa carrera no es un
-	// fallo del helper: se reintenta un numero acotado de veces y solo se
-	// tolera "direccion en uso"; cualquier otro error corta el test.
-	const intentos = 10
-
-	var ultimo error
-	for i := 0; i < intentos; i++ {
-		puerto, err := puertoLibre()
-		if err != nil {
-			t.Fatalf("puertoLibre() dio error: %v", err)
-		}
-		if !puertoValido(puerto) {
-			t.Fatalf("puertoLibre() = %d, fuera de rango", puerto)
-		}
-
-		// Lo ha soltado: se puede volver a escuchar en el mismo puerto.
-		l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", puerto))
-		if err == nil {
-			l.Close()
-			return
-		}
-		if !esDireccionEnUso(err) {
-			t.Fatalf("el puerto %d no se pudo reusar: %v", puerto, err)
-		}
-		ultimo = err
+// escucharEn vuelve a coger el puerto por el protocolo dado, para comprobar
+// que puertoLibreDe de verdad lo solto.
+func escucharEn(protocolo string, puerto int) (io.Closer, error) {
+	dir := fmt.Sprintf("127.0.0.1:%d", puerto)
+	if protocolo == "udp" {
+		return net.ListenPacket("udp", dir)
 	}
-
-	t.Fatalf("puertoLibre() devolvio un puerto ya cogido en %d intentos seguidos; el ultimo error fue: %v",
-		intentos, ultimo)
+	return net.Listen("tcp", dir)
 }
 
-func TestPuertoLibreSoloLoopback(t *testing.T) {
-	// El puerto se pide en 127.0.0.1, no en todas las interfaces.
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("no se pudo escuchar en loopback: %v", err)
-	}
-	defer l.Close()
+// TestPuertoLibreDe comprueba, por protocolo, que el puerto se pide y se suelta
+// de verdad: se vuelve a coger por el MISMO protocolo que se sondeo. Un sondeo
+// en tcp no probaria nada de un deploy udp, que es justo el fallo que arregla.
+func TestPuertoLibreDe(t *testing.T) {
+	for _, protocolo := range []string{"tcp", "udp"} {
+		t.Run(protocolo, func(t *testing.T) {
+			// puertoLibreDe suelta el puerto antes de devolverlo, asi que otro
+			// proceso puede cogerlo antes de que lo reusemos. Esa carrera no es
+			// un fallo del helper: se reintenta un numero acotado de veces y
+			// solo se tolera "direccion en uso".
+			const intentos = 10
 
-	dir, ok := l.Addr().(*net.TCPAddr)
-	if !ok {
-		t.Fatalf("direccion inesperada: %v", l.Addr())
+			var ultimo error
+			for i := 0; i < intentos; i++ {
+				dir, err := puertoLibreDe(protocolo)
+				if err != nil {
+					t.Fatalf("puertoLibreDe(%q) dio error: %v", protocolo, err)
+				}
+				if !puertoValido(int(dir.Port())) {
+					t.Fatalf("puertoLibreDe(%q) = %v, puerto fuera de rango", protocolo, dir)
+				}
+
+				c, err := escucharEn(protocolo, int(dir.Port()))
+				if err == nil {
+					c.Close()
+					return
+				}
+				if !esDireccionEnUso(err) {
+					t.Fatalf("el puerto %v no se pudo reusar en %s: %v", dir, protocolo, err)
+				}
+				ultimo = err
+			}
+
+			t.Fatalf("puertoLibreDe(%q) devolvio un puerto cogido en %d intentos seguidos; ultimo error: %v",
+				protocolo, intentos, ultimo)
+		})
 	}
-	if !dir.IP.IsLoopback() {
-		t.Errorf("IP = %v, se esperaba loopback", dir.IP)
+}
+
+// TestPuertoLibreDeSoloLoopback observa la propiedad sobre lo que devuelve
+// puertoLibreDe, no sobre un listener que monte el propio test: si la funcion
+// atase 0.0.0.0:0, este test se pondria rojo.
+func TestPuertoLibreDeSoloLoopback(t *testing.T) {
+	for _, protocolo := range []string{"tcp", "udp"} {
+		t.Run(protocolo, func(t *testing.T) {
+			dir, err := puertoLibreDe(protocolo)
+			if err != nil {
+				t.Fatalf("puertoLibreDe(%q) dio error: %v", protocolo, err)
+			}
+			if !dir.Addr().IsLoopback() {
+				t.Errorf("direccion = %v, se esperaba loopback: al exterior se sale por Caddy", dir)
+			}
+			if dir.Addr().IsUnspecified() {
+				t.Errorf("direccion = %v, no se puede atar a todas las interfaces", dir)
+			}
+		})
+	}
+}
+
+// El sondeo udp tiene que mirar el espacio de puertos udp, que es independiente
+// del de tcp: un numero cogido en udp puede seguir libre en tcp.
+func TestPuertoLibreDeUsaElEspacioDelProtocolo(t *testing.T) {
+	c, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("no se pudo ocupar un puerto udp: %v", err)
+	}
+	defer c.Close()
+	ocupadoUDP := c.LocalAddr().(*net.UDPAddr).Port
+
+	// El mismo numero sigue libre en tcp: por eso sondear en tcp no sirve para
+	// un deploy udp.
+	l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", ocupadoUDP))
+	if err != nil {
+		t.Skipf("el puerto %d tambien estaba cogido en tcp, no se puede demostrar aqui", ocupadoUDP)
+	}
+	l.Close()
+
+	// Y el sondeo udp nunca devuelve el que esta cogido en udp.
+	for i := 0; i < 20; i++ {
+		dir, err := puertoLibreDe("udp")
+		if err != nil {
+			t.Fatalf("puertoLibreDe(\"udp\") dio error: %v", err)
+		}
+		if int(dir.Port()) == ocupadoUDP {
+			t.Fatalf("puertoLibreDe(\"udp\") devolvio %d, que esta cogido en udp", ocupadoUDP)
+		}
+	}
+}
+
+func TestPuertoLibreProtocoloDesconocido(t *testing.T) {
+	for _, protocolo := range []string{"", "sctp", "TCP"} {
+		if _, err := puertoLibreDe(protocolo); err == nil {
+			t.Errorf("puertoLibreDe(%q) no dio error", protocolo)
+		}
+	}
+}
+
+func TestPuertoLibreDevuelveSoloElNumero(t *testing.T) {
+	puerto, err := puertoLibre("tcp")
+	if err != nil {
+		t.Fatalf("puertoLibre(\"tcp\") dio error: %v", err)
+	}
+	if !puertoValido(puerto) {
+		t.Errorf("puertoLibre(\"tcp\") = %d, fuera de rango", puerto)
+	}
+	if _, err := puertoLibre("sctp"); err == nil {
+		t.Error("puertoLibre(\"sctp\") no dio error")
+	}
+}
+
+func TestDireccionDeRechazaLoInesperado(t *testing.T) {
+	if _, err := direccionDe(&net.UnixAddr{Name: "/tmp/x", Net: "unix"}); err == nil {
+		t.Error("direccionDe con una direccion unix no dio error")
 	}
 }
 
@@ -725,5 +804,445 @@ func TestIdCorto(t *testing.T) {
 		if got := idCorto(entrada); got != esperado {
 			t.Errorf("idCorto(%q) = %q, se esperaba %q", entrada, got, esperado)
 		}
+	}
+}
+
+// --- (3) git clone: inyeccion de opciones -------------------------------
+
+// argumentosClone tiene que llevar `--` antes del repo. Sin el, git lee una
+// cadena que empieza por `-` como opcion: medido con git, `git clone --depth 1
+// '--upload-pack=touch x' ./empty` se come la cadena como bandera y toma
+// ./empty como repositorio.
+func TestArgumentosCloneLlevanElSeparador(t *testing.T) {
+	args := argumentosClone("https://github.com/juanrz24/app.git", "/tmp/mh-123")
+
+	i := -1
+	for n, a := range args {
+		if a == "--" {
+			i = n
+			break
+		}
+	}
+	if i < 0 {
+		t.Fatalf("argumentosClone = %q, falta el separador --", args)
+	}
+
+	repo := args[len(args)-2]
+	ruta := args[len(args)-1]
+	if repo != "https://github.com/juanrz24/app.git" || ruta != "/tmp/mh-123" {
+		t.Errorf("argumentosClone = %q, el repo y la ruta deben ir al final", args)
+	}
+	if i >= len(args)-2 {
+		t.Errorf("argumentosClone = %q, el -- debe ir antes del repo", args)
+	}
+	if args[0] != "clone" {
+		t.Errorf("argumentosClone = %q, deberia empezar por clone", args)
+	}
+}
+
+// Y aparte del `--`, un repo que empieza por `-` se rechaza al parsear.
+func TestParsearDeployRechazaRepoConGuion(t *testing.T) {
+	casos := [][]string{
+		{"--", "--upload-pack=touch x"},
+		{"--", "-u"},
+		{"--", "--depth=99"},
+	}
+	for _, args := range casos {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			o, err := parsearDeploy(args)
+			if err == nil {
+				t.Fatalf("parsearDeploy(%q) acepto el repo %q", args, o.repo)
+			}
+			if !strings.Contains(err.Error(), "empieza por '-'") {
+				t.Errorf("error = %q, deberia explicar que el repo empieza por '-'", err)
+			}
+		})
+	}
+}
+
+func TestParsearDeployAceptaRepoNormal(t *testing.T) {
+	for _, repo := range []string{
+		"https://github.com/juanrz24/app.git",
+		"git@github.com:juanrz24/app.git",
+		"./app",
+		"/srv/app",
+	} {
+		o, err := parsearDeploy([]string{repo})
+		if err != nil {
+			t.Errorf("parsearDeploy(%q) dio error: %v", repo, err)
+			continue
+		}
+		if o.repo != repo {
+			t.Errorf("repo = %q, se esperaba %q", o.repo, repo)
+		}
+	}
+}
+
+// --- (4) salida de stdout ------------------------------------------------
+
+func TestLineasSalida(t *testing.T) {
+	casos := []struct {
+		nombre     string
+		contenedor puertoExpuesto
+		protocolo  string
+	}{
+		{"tcp", puertoExpuesto{numero: 8080, protocolo: "tcp"}, "tcp"},
+		{"udp", puertoExpuesto{numero: 53, protocolo: "udp"}, "udp"},
+	}
+
+	for _, c := range casos {
+		t.Run(c.nombre, func(t *testing.T) {
+			lineas := lineasSalida("mh/app:9f2c1ab", "4f1b2c3d4e5f6a7b", 49213, c.contenedor)
+
+			// Formato clave=valor, una por linea, parseable sin esfuerzo.
+			valores := map[string]string{}
+			for _, l := range lineas {
+				clave, valor, ok := strings.Cut(l, "=")
+				if !ok {
+					t.Fatalf("la linea %q no es clave=valor", l)
+				}
+				if clave == "" || strings.ContainsAny(clave, " \t") {
+					t.Errorf("clave invalida en %q", l)
+				}
+				if _, repetida := valores[clave]; repetida {
+					t.Errorf("clave %q repetida", clave)
+				}
+				valores[clave] = valor
+			}
+
+			esperado := map[string]string{
+				"image":          "mh/app:9f2c1ab",
+				"container_id":   "4f1b2c3d4e5f6a7b",
+				"host_port":      "49213",
+				"container_port": fmt.Sprintf("%d", c.contenedor.numero),
+				"protocol":       c.protocolo,
+				"address":        "127.0.0.1:49213",
+			}
+			if len(valores) != len(esperado) {
+				t.Errorf("claves = %v, se esperaban %d", valores, len(esperado))
+			}
+			for clave, quiero := range esperado {
+				if valores[clave] != quiero {
+					t.Errorf("%s = %q, se esperaba %q", clave, valores[clave], quiero)
+				}
+			}
+		})
+	}
+}
+
+// Sin protocol, MH-15 no puede distinguir container_port=53 tcp de udp.
+func TestLineasSalidaDistingueProtocolo(t *testing.T) {
+	tcp := strings.Join(lineasSalida("i", "id", 1, puertoExpuesto{numero: 53, protocolo: "tcp"}), "\n")
+	udp := strings.Join(lineasSalida("i", "id", 1, puertoExpuesto{numero: 53, protocolo: "udp"}), "\n")
+	if tcp == udp {
+		t.Error("la salida de 53/tcp y 53/udp es identica: falta protocol=")
+	}
+}
+
+// --- (5) --help ----------------------------------------------------------
+
+func TestParsearDeployAyuda(t *testing.T) {
+	for _, args := range [][]string{
+		{"--help"},
+		{"-h"},
+		{"repo", "--help"},
+		{"--help", "repo"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			_, err := parsearDeploy(args)
+			if !errors.Is(err, flag.ErrHelp) {
+				t.Fatalf("parsearDeploy(%q) dio %v, se esperaba flag.ErrHelp", args, err)
+			}
+		})
+	}
+}
+
+func TestEjecutarCodigosDeSalida(t *testing.T) {
+	casos := []struct {
+		nombre   string
+		args     []string
+		codigo   int
+		enStdout string
+		enStderr string
+	}{
+		{"deploy --help", []string{"deploy", "--help"}, 0, usoDeploy, ""},
+		{"deploy -h", []string{"deploy", "-h"}, 0, usoDeploy, ""},
+		{"sin argumentos", nil, 1, "", usoDeploy},
+		{"comando desconocido", []string{"jugar"}, 1, "", "comando desconocido"},
+		{"deploy sin repo", []string{"deploy"}, 1, "", "falta el repo"},
+		{"deploy con repo con guion", []string{"deploy", "--", "-u"}, 1, "", "empieza por '-'"},
+	}
+
+	for _, c := range casos {
+		t.Run(c.nombre, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			codigo := ejecutar(c.args, &stdout, &stderr)
+
+			if codigo != c.codigo {
+				t.Errorf("codigo = %d, se esperaba %d (stdout=%q stderr=%q)",
+					codigo, c.codigo, stdout.String(), stderr.String())
+			}
+			if c.enStdout != "" && !strings.Contains(stdout.String(), c.enStdout) {
+				t.Errorf("stdout = %q, deberia contener %q", stdout.String(), c.enStdout)
+			}
+			if c.enStdout == "" && stdout.Len() != 0 {
+				t.Errorf("stdout = %q, se esperaba vacio", stdout.String())
+			}
+			if c.enStderr != "" && !strings.Contains(stderr.String(), c.enStderr) {
+				t.Errorf("stderr = %q, deberia contener %q", stderr.String(), c.enStderr)
+			}
+		})
+	}
+}
+
+// El uso tiene que nombrar el comando y la bandera.
+func TestUsoDeploy(t *testing.T) {
+	for _, trozo := range []string{"mh deploy", "--port", "<repo>"} {
+		if !strings.Contains(usoDeploy, trozo) {
+			t.Errorf("usoDeploy = %q, deberia contener %q", usoDeploy, trozo)
+		}
+	}
+}
+
+// --- (6) la secuencia real de dockerCrearYArrancar ----------------------
+
+// dockerFalso sustituye a dockerSalida y apunta cada invocacion, para poder
+// probar sin Docker la secuencia create -> start -> rm.
+type dockerFalso struct {
+	llamadas  [][]string
+	idCreado  string
+	errCreate error
+	errStart  error
+	errRemove error
+	// fallosStart hace que los primeros N `start` fallen con errStart y los
+	// siguientes salgan bien, para ejercitar los reintentos. Si se deja en 0,
+	// errStart hace fallar todos los `start`.
+	fallosStart int
+
+	conCuenta bool // interno: si fallosStart venia puesto
+}
+
+func (d *dockerFalso) instalar(t *testing.T) {
+	t.Helper()
+	d.conCuenta = d.fallosStart > 0
+	anterior := dockerSalida
+	dockerSalida = d.correr
+	t.Cleanup(func() { dockerSalida = anterior })
+}
+
+func (d *dockerFalso) correr(args ...string) (string, error) {
+	d.llamadas = append(d.llamadas, args)
+
+	switch args[0] {
+	case "create":
+		if d.errCreate != nil {
+			return "", d.errCreate
+		}
+		return d.idCreado, nil
+
+	case "start":
+		if d.fallosStart > 0 {
+			d.fallosStart--
+			return "", d.errStart
+		}
+		if d.errStart != nil && !d.conCuenta {
+			return "", d.errStart
+		}
+		return args[1], nil
+
+	case "rm":
+		if d.errRemove != nil {
+			return "", d.errRemove
+		}
+		return args[len(args)-1], nil
+	}
+
+	return "", fmt.Errorf("el test no esperaba docker %q", args)
+}
+
+func (d *dockerFalso) verbos() []string {
+	var v []string
+	for _, l := range d.llamadas {
+		v = append(v, l[0])
+	}
+	return v
+}
+
+func TestDockerCrearYArrancarCaminoBueno(t *testing.T) {
+	d := &dockerFalso{idCreado: "4f1b2c3d4e5f6a7b8c9d"}
+	d.instalar(t)
+
+	id, err := dockerCrearYArrancar("mh/app:abc", 49213, puertoExpuesto{numero: 8080, protocolo: "tcp"})
+	if err != nil {
+		t.Fatalf("error inesperado: %v", err)
+	}
+	if id != d.idCreado {
+		t.Errorf("id = %q, se esperaba %q", id, d.idCreado)
+	}
+
+	if got := strings.Join(d.verbos(), ","); got != "create,start" {
+		t.Errorf("secuencia = %s, se esperaba create,start", got)
+	}
+
+	// El create publica solo en loopback y con el protocolo correcto.
+	create := strings.Join(d.llamadas[0], " ")
+	if !strings.Contains(create, "127.0.0.1:49213:8080/tcp") {
+		t.Errorf("create = %q, falta la publicacion en loopback", create)
+	}
+	if strings.Contains(create, "0.0.0.0") {
+		t.Errorf("create = %q, nunca se publica en 0.0.0.0", create)
+	}
+	if d.llamadas[1][1] != d.idCreado {
+		t.Errorf("start = %q, deberia arrancar el id que dio create", d.llamadas[1])
+	}
+}
+
+func TestDockerCrearYArrancarUdpPublicaUdp(t *testing.T) {
+	d := &dockerFalso{idCreado: "abc123456789"}
+	d.instalar(t)
+
+	if _, err := dockerCrearYArrancar("mh/dns:abc", 51700, puertoExpuesto{numero: 53, protocolo: "udp"}); err != nil {
+		t.Fatalf("error inesperado: %v", err)
+	}
+	if create := strings.Join(d.llamadas[0], " "); !strings.Contains(create, "127.0.0.1:51700:53/udp") {
+		t.Errorf("create = %q, deberia publicar 53/udp", create)
+	}
+}
+
+// Si start falla y el borrado sale bien, el error se queda reintentable y se
+// ha limpiado el contenedor.
+func TestDockerCrearYArrancarBorraTrasFalloDeStart(t *testing.T) {
+	d := &dockerFalso{
+		idCreado: "4f1b2c3d4e5f6a7b8c9d",
+		errStart: errors.New("Bind for 127.0.0.1:49213 failed: port is already allocated"),
+	}
+	d.instalar(t)
+
+	_, err := dockerCrearYArrancar("mh/app:abc", 49213, puertoExpuesto{numero: 8080, protocolo: "tcp"})
+	if err == nil {
+		t.Fatal("se esperaba un error")
+	}
+
+	if got := strings.Join(d.verbos(), ","); got != "create,start,rm" {
+		t.Fatalf("secuencia = %s, se esperaba create,start,rm", got)
+	}
+	rm := d.llamadas[2]
+	if rm[len(rm)-1] != d.idCreado {
+		t.Errorf("rm = %q, deberia borrar el contenedor creado", rm)
+	}
+
+	// El puerto estaba cogido: este sigue siendo reintentable.
+	if !esPuertoOcupado(err) {
+		t.Errorf("error = %q, deberia ser reintentable si la limpieza salio bien", err)
+	}
+	var noReintentable errorNoReintentable
+	if errors.As(err, &noReintentable) {
+		t.Errorf("error = %q, no deberia estar marcado como no reintentable", err)
+	}
+}
+
+// Si ademas falla el borrado, el error se marca no reintentable para no ir
+// dejando contenedores creados en cada vuelta.
+func TestDockerCrearYArrancarNoReintentableSiFallaElBorrado(t *testing.T) {
+	d := &dockerFalso{
+		idCreado:  "4f1b2c3d4e5f6a7b8c9d",
+		errStart:  errors.New("Bind for 127.0.0.1:49213 failed: port is already allocated"),
+		errRemove: errors.New("docker rm: No such container"),
+	}
+	d.instalar(t)
+
+	_, err := dockerCrearYArrancar("mh/app:abc", 49213, puertoExpuesto{numero: 8080, protocolo: "tcp"})
+	if err == nil {
+		t.Fatal("se esperaba un error")
+	}
+
+	var noReintentable errorNoReintentable
+	if !errors.As(err, &noReintentable) {
+		t.Fatalf("error = %q, deberia ser errorNoReintentable", err)
+	}
+	if esPuertoOcupado(err) {
+		t.Errorf("error = %q, no deberia reintentarse aunque hable de puerto ocupado", err)
+	}
+	// El mensaje conserva las dos causas.
+	if !strings.Contains(err.Error(), "port is already allocated") {
+		t.Errorf("error = %q, deberia conservar el fallo de start", err)
+	}
+	if !strings.Contains(err.Error(), "No such container") {
+		t.Errorf("error = %q, deberia conservar el fallo de borrado", err)
+	}
+}
+
+func TestDockerCrearYArrancarCreateFalla(t *testing.T) {
+	d := &dockerFalso{errCreate: errors.New("no such image: mh/app:abc")}
+	d.instalar(t)
+
+	if _, err := dockerCrearYArrancar("mh/app:abc", 49213, puertoExpuesto{numero: 8080, protocolo: "tcp"}); err == nil {
+		t.Fatal("se esperaba un error")
+	}
+	if got := strings.Join(d.verbos(), ","); got != "create" {
+		t.Errorf("secuencia = %s, si create falla no se arranca ni se borra", got)
+	}
+}
+
+func TestDockerCrearYArrancarCreateSinId(t *testing.T) {
+	d := &dockerFalso{idCreado: ""}
+	d.instalar(t)
+
+	if _, err := dockerCrearYArrancar("mh/app:abc", 49213, puertoExpuesto{numero: 8080, protocolo: "tcp"}); err == nil {
+		t.Fatal("se esperaba un error cuando create no devuelve id")
+	}
+	if got := strings.Join(d.verbos(), ","); got != "create" {
+		t.Errorf("secuencia = %s, sin id no se puede arrancar", got)
+	}
+}
+
+// La secuencia completa de verdad: arrancarConReintentos sobre el
+// dockerCrearYArrancar real, con los dos primeros start fallando por puerto
+// cogido. Cada intento fallido tiene que haber borrado su contenedor.
+func TestArrancarConReintentosSobreLaSecuenciaReal(t *testing.T) {
+	d := &dockerFalso{
+		idCreado:    "4f1b2c3d4e5f6a7b8c9d",
+		errStart:    errors.New("Bind for 127.0.0.1:0 failed: port is already allocated"),
+		fallosStart: 2,
+	}
+	d.instalar(t)
+
+	puertos := []int{40000, 40001, 40002}
+	i := 0
+
+	id, puerto, err := arrancarConReintentos(5,
+		func() (int, error) {
+			p := puertos[i]
+			i++
+			return p, nil
+		},
+		func(puertoHost int) (string, error) {
+			return dockerCrearYArrancar("mh/app:abc", puertoHost, puertoExpuesto{numero: 8080, protocolo: "tcp"})
+		},
+	)
+	if err != nil {
+		t.Fatalf("error inesperado: %v", err)
+	}
+	if id != d.idCreado {
+		t.Errorf("id = %q, se esperaba %q", id, d.idCreado)
+	}
+	if puerto != 40002 {
+		t.Errorf("puerto = %d, se esperaba 40002 (el tercer intento)", puerto)
+	}
+
+	// create,start,rm (x2 fallidos) + create,start (el bueno).
+	if got := strings.Join(d.verbos(), ","); got != "create,start,rm,create,start,rm,create,start" {
+		t.Errorf("secuencia = %s", got)
+	}
+
+	// Los dos intentos fallidos se limpiaron: tantos rm como starts fallidos.
+	rms := 0
+	for _, v := range d.verbos() {
+		if v == "rm" {
+			rms++
+		}
+	}
+	if rms != 2 {
+		t.Errorf("rm = %d, se esperaban 2: un borrado por intento fallido", rms)
 	}
 }

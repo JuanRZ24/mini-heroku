@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path"
@@ -19,24 +20,37 @@ import (
 // contenedor cuando Docker contesta que el puerto del host esta ocupado.
 const intentosArranque = 5
 
+const usoDeploy = "uso: mh deploy [--port <puerto>] <repo>"
+
 func main() {
-	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "uso: mh deploy [--port <puerto>] <repo>")
-		os.Exit(1)
+	os.Exit(ejecutar(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+// ejecutar reparte el comando y devuelve el codigo de salida, en vez de llamar
+// a os.Exit, para que los codigos se puedan probar.
+func ejecutar(args []string, stdout, stderr io.Writer) int {
+	if len(args) < 1 {
+		fmt.Fprintln(stderr, usoDeploy)
+		return 1
 	}
 
-	comando := os.Args[1]
-
-	switch comando {
+	switch comando := args[0]; comando {
 	case "deploy":
-		if err := ejecutarDeploy(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, "error:", err)
-			os.Exit(1)
+		if err := ejecutarDeploy(args[1:]); err != nil {
+			// --help y -h no son un error: se pidio el uso, se imprime y se
+			// sale con 0.
+			if errors.Is(err, flag.ErrHelp) {
+				fmt.Fprintln(stdout, usoDeploy)
+				return 0
+			}
+			fmt.Fprintln(stderr, "error:", err)
+			return 1
 		}
+		return 0
 
 	default:
-		fmt.Fprintf(os.Stderr, "error: comando desconocido %q\n", comando)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "error: comando desconocido %q\n", comando)
+		return 1
 	}
 }
 
@@ -53,7 +67,7 @@ func ejecutarDeploy(args []string) error {
 	}
 	defer os.RemoveAll(ruta)
 
-	cmd := exec.Command("git", "clone", "--depth", "1", repo, ruta)
+	cmd := exec.Command("git", argumentosClone(repo, ruta)...)
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
@@ -90,10 +104,12 @@ func ejecutarDeploy(args []string) error {
 		return err
 	}
 
-	// MH-13: se arranca en un puerto libre del host y solo en loopback.
+	// MH-13: se arranca en un puerto libre del host y solo en loopback. El
+	// sondeo va por el mismo protocolo que se publica: un numero libre en TCP
+	// puede estar cogido en UDP, son espacios independientes.
 	id, puertoHost, err := arrancarConReintentos(
 		intentosArranque,
-		puertoLibre,
+		func() (int, error) { return puertoLibre(puertoContenedor.protocolo) },
 		func(puertoHost int) (string, error) {
 			return dockerCrearYArrancar(imagen, puertoHost, puertoContenedor)
 		},
@@ -102,14 +118,31 @@ func ejecutarDeploy(args []string) error {
 		return err
 	}
 
-	// Salida pensada para que MH-15 la parsee: una clave=valor por linea.
-	fmt.Printf("image=%s\n", imagen)
-	fmt.Printf("container_id=%s\n", id)
-	fmt.Printf("host_port=%d\n", puertoHost)
-	fmt.Printf("container_port=%d\n", puertoContenedor.numero)
-	fmt.Printf("address=127.0.0.1:%d\n", puertoHost)
-
+	for _, linea := range lineasSalida(imagen, id, puertoHost, puertoContenedor) {
+		fmt.Println(linea)
+	}
 	return nil
+}
+
+// argumentosClone arma el `git clone`. El `--` es obligatorio: sin el, un repo
+// que empiece por `-` lo lee git como una opcion en vez de como repositorio, y
+// asi se puede colar p.ej. --upload-pack.
+func argumentosClone(repo, ruta string) []string {
+	return []string{"clone", "--depth", "1", "--", repo, ruta}
+}
+
+// lineasSalida es lo que va a stdout, una clave=valor por linea, para que
+// MH-15 lo parsee sin esfuerzo. protocol va explicito porque con udp soportado
+// container_port por si solo no distingue 53/tcp de 53/udp.
+func lineasSalida(imagen, id string, puertoHost int, puertoContenedor puertoExpuesto) []string {
+	return []string{
+		fmt.Sprintf("image=%s", imagen),
+		fmt.Sprintf("container_id=%s", id),
+		fmt.Sprintf("host_port=%d", puertoHost),
+		fmt.Sprintf("container_port=%d", puertoContenedor.numero),
+		fmt.Sprintf("protocol=%s", puertoContenedor.protocolo),
+		fmt.Sprintf("address=127.0.0.1:%d", puertoHost),
+	}
 }
 
 // opcionesDeploy son los argumentos ya parseados de `mh deploy`.
@@ -135,6 +168,11 @@ func parsearDeploy(args []string) (opcionesDeploy, error) {
 	resto := args
 	for len(resto) > 0 {
 		if err := fs.Parse(resto); err != nil {
+			// --help y -h no son argumentos invalidos: suben tal cual para
+			// que ejecutar imprima el uso y salga con 0.
+			if errors.Is(err, flag.ErrHelp) {
+				return opcionesDeploy{}, err
+			}
 			return opcionesDeploy{}, fmt.Errorf("argumentos invalidos: %w", err)
 		}
 		resto = fs.Args()
@@ -156,11 +194,20 @@ func parsearDeploy(args []string) (opcionesDeploy, error) {
 
 	switch len(posicionales) {
 	case 0:
-		return opcionesDeploy{}, errors.New("falta el repo: uso `mh deploy [--port <puerto>] <repo>`")
+		return opcionesDeploy{}, fmt.Errorf("falta el repo: %s", usoDeploy)
 	case 1:
 	default:
 		return opcionesDeploy{}, fmt.Errorf("se esperaba un solo repo, llegaron %d: %s",
 			len(posicionales), strings.Join(posicionales, " "))
+	}
+
+	// Un repo que empieza por `-` no se acepta: aunque el clone lleva `--`, una
+	// cadena asi casi siempre es un argumento mal montado, y vale mas decirlo
+	// que intentar clonar algo que git va a rechazar igual.
+	repo := posicionales[0]
+	if strings.HasPrefix(repo, "-") {
+		return opcionesDeploy{}, fmt.Errorf(
+			"el repo %q empieza por '-': git lo leeria como una opcion, no como un repositorio", repo)
 	}
 
 	// Un --port invalido se rechaza aqui, antes de clonar y construir, para no
@@ -169,7 +216,7 @@ func parsearDeploy(args []string) (opcionesDeploy, error) {
 		return opcionesDeploy{}, fmt.Errorf("--port %d esta fuera de rango (1-65535)", *puertoFlag)
 	}
 
-	return opcionesDeploy{repo: posicionales[0], puerto: *puertoFlag, puertoDado: puertoDado}, nil
+	return opcionesDeploy{repo: repo, puerto: *puertoFlag, puertoDado: puertoDado}, nil
 }
 
 func puertoValido(p int) bool {
@@ -327,21 +374,56 @@ func protocoloDelPuertoDado(expuestos []puertoExpuesto, puerto int) (puertoExpue
 	}
 }
 
-// puertoLibre pide un puerto al sistema en loopback y lo suelta antes de
-// devolverlo. Hay una ventana entre el cierre y el `docker run`, por eso
-// arrancarConReintentos vuelve a intentarlo si el puerto se ocupa.
-func puertoLibre() (int, error) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, fmt.Errorf("no se pudo pedir un puerto libre: %w", err)
-	}
-	defer l.Close()
+// puertoLibreDe pide al sistema un puerto libre en loopback para el protocolo
+// que se va a publicar y lo suelta antes de devolverlo. Devuelve la direccion
+// entera, no solo el numero, para que se pueda comprobar que de verdad es
+// loopback. Hay una ventana entre el cierre y el arranque del contenedor, por
+// eso arrancarConReintentos vuelve a intentarlo si el puerto se ocupa.
+//
+// El protocolo importa: tcp y udp son espacios de puertos independientes, asi
+// que sondear en tcp no dice nada de si el numero esta libre en udp.
+func puertoLibreDe(protocolo string) (netip.AddrPort, error) {
+	switch protocolo {
+	case "tcp":
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return netip.AddrPort{}, fmt.Errorf("no se pudo pedir un puerto tcp libre: %w", err)
+		}
+		defer l.Close()
+		return direccionDe(l.Addr())
 
-	dir, ok := l.Addr().(*net.TCPAddr)
-	if !ok {
-		return 0, fmt.Errorf("direccion inesperada al pedir un puerto libre: %v", l.Addr())
+	case "udp":
+		c, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			return netip.AddrPort{}, fmt.Errorf("no se pudo pedir un puerto udp libre: %w", err)
+		}
+		defer c.Close()
+		return direccionDe(c.LocalAddr())
+
+	default:
+		return netip.AddrPort{}, fmt.Errorf(
+			"protocolo %q desconocido al pedir un puerto libre", protocolo)
 	}
-	return dir.Port, nil
+}
+
+// puertoLibre es puertoLibreDe cuando solo hace falta el numero.
+func puertoLibre(protocolo string) (int, error) {
+	dir, err := puertoLibreDe(protocolo)
+	if err != nil {
+		return 0, err
+	}
+	return int(dir.Port()), nil
+}
+
+func direccionDe(addr net.Addr) (netip.AddrPort, error) {
+	switch a := addr.(type) {
+	case *net.TCPAddr:
+		return a.AddrPort(), nil
+	case *net.UDPAddr:
+		return a.AddrPort(), nil
+	default:
+		return netip.AddrPort{}, fmt.Errorf("direccion inesperada al pedir un puerto libre: %v", addr)
+	}
 }
 
 // arrancarConReintentos pide un puerto libre y arranca el contenedor, y si
@@ -487,8 +569,9 @@ func dockerCrearYArrancar(imagen string, puertoHost int, puertoContenedor puerto
 }
 
 // dockerSalida corre docker y devuelve su stdout. El stderr va dentro del error
-// para que esPuertoOcupado pueda leer el motivo.
-func dockerSalida(args ...string) (string, error) {
+// para que esPuertoOcupado pueda leer el motivo. Es una variable de paquete
+// para poder probar sin Docker la secuencia de dockerCrearYArrancar.
+var dockerSalida = func(args ...string) (string, error) {
 	cmd := exec.Command("docker", args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
