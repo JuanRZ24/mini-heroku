@@ -24,7 +24,7 @@ import (
 const intentosArranque = 5
 
 const usoDeploy = "uso: mh deploy [--port <puerto>] [--caddy-admin <host:puerto>] " +
-	"[--base-domain <dominio>] [--reserved-hosts <host,host>] <repo>"
+	"[--caddy-server <nombre>] [--base-domain <dominio>] [--reserved-hosts <host,host>] <repo>"
 
 func main() {
 	os.Exit(ejecutar(os.Args[1:], os.Stdout, os.Stderr))
@@ -110,9 +110,15 @@ func ejecutarDeploy(args []string) error {
 		return fmt.Errorf("no se pudo construir la imagen %s: %w", imagen, err)
 	}
 
-	caddy := nuevoClienteCaddy(opciones.adminCaddy)
+	caddy := nuevoClienteCaddy(opciones.adminCaddy, opciones.servidorCaddy)
 	lineas, err := desplegarImagen(imagen, app, host, opciones, caddy.publicarRutaAntesDelRespaldo)
 	if err != nil {
+		// Si el contenedor quedo arriba, desplegarImagen devuelve sus lineas
+		// aunque haya error: van a stderr, porque stdout es solo para un
+		// deploy que salio bien.
+		for _, linea := range lineas {
+			fmt.Fprintln(os.Stderr, linea)
+		}
 		return err
 	}
 	for _, linea := range lineas {
@@ -170,11 +176,13 @@ func desplegarImagen(
 	destino := direccionLoopback(puertoHost)
 	lineas := lineasSalida(imagen, id, puertoHost, puertoContenedor, host)
 	if err := publicar(rutaDeApp(app, host, destino)); err != nil {
-		// El contenedor ya esta arriba y la salida no se imprime, asi que sin
-		// el id aqui quedaria un contenedor invisible. No se borra solo:
-		// deshacer el arranque es una decision que no toca a este PR.
-		return nil, fmt.Errorf("el contenedor %s quedo arriba en %s pero la ruta de %s no se publico: %w",
-			idCorto(id), destino, host, err)
+		// El contenedor ya esta arriba. No se borra solo (deshacer el arranque
+		// es una decision que no toca a este PR), asi que se devuelven las
+		// lineas igualmente: ejecutarDeploy las saca por stderr y el id
+		// completo va en el error, para que quien limpie no tenga que ponerse
+		// a adivinar con docker ps.
+		return lineas, fmt.Errorf("el contenedor %s quedo arriba en %s pero la ruta de %s no se publico "+
+			"(borralo con: docker rm -f %s): %w", id, destino, host, id, err)
 	}
 	return lineas, nil
 }
@@ -222,6 +230,7 @@ type opcionesDeploy struct {
 	// MH-14 y MH-15: ajustes del homelab. Los tres salen de resolverAjuste, o
 	// sea bandera > variable de entorno > valor por defecto.
 	adminCaddy      string
+	servidorCaddy   string
 	dominioBase     string
 	hostsReservados []string
 }
@@ -236,6 +245,8 @@ func parsearDeploy(args []string) (opcionesDeploy, error) {
 	puertoFlag := fs.Int("port", 0, "puerto que escucha la app dentro del contenedor")
 	adminFlag := fs.String("caddy-admin", adminCaddyPorDefecto,
 		"direccion de la API admin de Caddy (o "+envAdminCaddy+")")
+	servidorFlag := fs.String("caddy-server", servidorCaddyPorDefecto,
+		"nombre del servidor http en la config de Caddy (o "+envServidorCaddy+")")
 	baseFlag := fs.String("base-domain", dominioBasePorDefecto,
 		"dominio base del que cuelga <app>.<base> (o "+envDominioBase+")")
 	reservadosFlag := fs.String("reserved-hosts", strings.Join(hostsReservadosPorDefecto, ","),
@@ -295,17 +306,29 @@ func parsearDeploy(args []string) (opcionesDeploy, error) {
 	if admin == "" {
 		return opcionesDeploy{}, errors.New("--caddy-admin esta vacio: hace falta la direccion de la API admin de Caddy")
 	}
+	servidor := resolverAjuste(*servidorFlag, dadas["caddy-server"], envServidorCaddy, servidorCaddyPorDefecto)
+	if err := comprobarServidorCaddy(servidor); err != nil {
+		return opcionesDeploy{}, err
+	}
+
 	base := resolverAjuste(*baseFlag, dadas["base-domain"], envDominioBase, dominioBasePorDefecto)
 	if base == "" {
 		return opcionesDeploy{}, errors.New("--base-domain esta vacio: hace falta el dominio base")
 	}
+	// El dominio base se comprueba igual que el nombre de la app: si entra
+	// cualquier cosa, el host sale con ella dentro y queda un matcher al que
+	// no llega nadie.
+	if err := comprobarDominioBase(base); err != nil {
+		return opcionesDeploy{}, err
+	}
 
 	return opcionesDeploy{
-		repo:        repo,
-		puerto:      *puertoFlag,
-		puertoDado:  puertoDado,
-		adminCaddy:  admin,
-		dominioBase: strings.ToLower(base),
+		repo:          repo,
+		puerto:        *puertoFlag,
+		puertoDado:    puertoDado,
+		adminCaddy:    admin,
+		servidorCaddy: servidor,
+		dominioBase:   strings.ToLower(base),
 		// Una lista vacia a proposito (`--reserved-hosts ""`) es valida: dice
 		// que no hay nada reservado.
 		hostsReservados: parsearHostsReservados(resolverAjuste(
@@ -343,29 +366,72 @@ func nombreApp(repo string) string {
 	return strings.ToLower(nombre)
 }
 
+// motivoEtiquetaInvalida dice por que una etiqueta no vale como etiqueta DNS, o
+// "" si vale. Lo comparten el nombre de la app y cada trozo del dominio base,
+// que acaban pegados en el mismo host.
+func motivoEtiquetaInvalida(etiqueta string) string {
+	switch {
+	case etiqueta == "":
+		return "esta vacia"
+	case len(etiqueta) > 63:
+		return "pasa de 63 caracteres"
+	case strings.HasPrefix(etiqueta, "-"), strings.HasSuffix(etiqueta, "-"):
+		return "empieza o acaba en guion"
+	}
+
+	for _, c := range etiqueta {
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+			return fmt.Sprintf("el caracter %q no vale", c)
+		}
+	}
+	return ""
+}
+
 // comprobarNombreApp exige que el nombre valga como etiqueta DNS, porque va a
 // ser la primera etiqueta del host. Un nombre de repo con guion bajo o con
 // mayusculas raras daria un host que no resuelve, y vale mas decirlo antes de
 // clonar que publicar una ruta a la que nadie puede llegar.
 func comprobarNombreApp(app string) error {
-	invalido := func(motivo string) error {
+	if motivo := motivoEtiquetaInvalida(app); motivo != "" {
 		return fmt.Errorf("el nombre de app %q no vale como etiqueta DNS (%s): "+
 			"hace falta a-z, 0-9 y guiones, sin empezar ni acabar en guion", app, motivo)
 	}
+	return nil
+}
 
-	switch {
-	case app == "":
-		return invalido("esta vacio")
-	case len(app) > 63:
-		return invalido("pasa de 63 caracteres")
-	case strings.HasPrefix(app, "-"), strings.HasSuffix(app, "-"):
-		return invalido("empieza o acaba en guion")
+// comprobarDominioBase pide lo mismo al dominio base, etiqueta a etiqueta. Sin
+// esto, un --base-domain "foo bar" daria el host "app.foo bar": un matcher de
+// Caddy al que no llega nadie.
+func comprobarDominioBase(base string) error {
+	invalido := func(motivo string) error {
+		return fmt.Errorf("el dominio base %q no vale como nombre DNS (%s): "+
+			"hace falta a-z, 0-9, guiones y puntos, sin empezar ni acabar en guion", base, motivo)
 	}
 
-	for _, c := range app {
-		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
-			return invalido(fmt.Sprintf("el caracter %q no vale", c))
+	base = strings.ToLower(strings.TrimSuffix(base, "."))
+	if base == "" {
+		return invalido("esta vacio")
+	}
+	if len(base) > 253 {
+		return invalido("pasa de 253 caracteres")
+	}
+	for _, etiqueta := range strings.Split(base, ".") {
+		if motivo := motivoEtiquetaInvalida(etiqueta); motivo != "" {
+			return invalido(fmt.Sprintf("la etiqueta %q %s", etiqueta, motivo))
 		}
+	}
+	return nil
+}
+
+// comprobarServidorCaddy comprueba el nombre del servidor, que va metido en la
+// URL de la API admin: con una barra o un espacio dentro, la peticion iria a
+// otro sitio.
+func comprobarServidorCaddy(servidor string) error {
+	if servidor == "" {
+		return errors.New("--caddy-server esta vacio: hace falta el nombre del servidor http de Caddy")
+	}
+	if strings.ContainsAny(servidor, "/? #") {
+		return fmt.Errorf("el servidor de Caddy %q no vale: no puede llevar barras, espacios, ? ni #", servidor)
 	}
 	return nil
 }
@@ -743,9 +809,12 @@ const (
 	// Docker.
 	adminCaddyPorDefecto = "localhost:2019"
 
-	// servidorCaddy es el nombre del servidor http dentro de la config de
-	// Caddy. srv0 es el que sale cuando la config viene de un Caddyfile.
-	servidorCaddy = "srv0"
+	// servidorCaddyPorDefecto es el nombre del servidor http dentro de la
+	// config de Caddy. srv0 es el primero que sale cuando la config viene de
+	// un Caddyfile, pero un Caddyfile con sitios en puertos distintos da
+	// tambien srv1, srv2..., asi que se puede cambiar con --caddy-server o
+	// con MH_CADDY_SERVER.
+	servidorCaddyPorDefecto = "srv0"
 
 	// tiempoLimiteCaddy acota la peticion: si la API admin no contesta, mejor
 	// un error que un deploy colgado para siempre.
@@ -757,6 +826,7 @@ const (
 	maxCuerpoError = 512
 
 	envAdminCaddy      = "MH_CADDY_ADMIN"
+	envServidorCaddy   = "MH_CADDY_SERVER"
 	envDominioBase     = "MH_BASE_DOMAIN"
 	envHostsReservados = "MH_RESERVED_HOSTS"
 )
@@ -773,13 +843,28 @@ type clienteCaddy struct {
 	admin string
 	// servidor es el nombre del servidor http en la config de Caddy.
 	servidor string
+	// avisos es donde van los avisos que no paran el deploy. Nil es os.Stderr.
+	avisos io.Writer
 }
 
-func nuevoClienteCaddy(admin string) clienteCaddy {
+func nuevoClienteCaddy(admin, servidor string) clienteCaddy {
 	if strings.TrimSpace(admin) == "" {
 		admin = adminCaddyPorDefecto
 	}
-	return clienteCaddy{admin: strings.TrimSpace(admin), servidor: servidorCaddy}
+	if strings.TrimSpace(servidor) == "" {
+		servidor = servidorCaddyPorDefecto
+	}
+	return clienteCaddy{admin: strings.TrimSpace(admin), servidor: strings.TrimSpace(servidor)}
+}
+
+// avisar saca por avisos algo que el deploy no para pero que hay que contar. Va
+// a stderr, como el resto de lo que no es la salida parseable del deploy.
+func (c clienteCaddy) avisar(formato string, args ...any) {
+	w := c.avisos
+	if w == nil {
+		w = os.Stderr
+	}
+	fmt.Fprintf(w, "aviso: "+formato+"\n", args...)
 }
 
 // base arma el prefijo de las URL de la API. Se acepta tanto `localhost:2019`
@@ -793,10 +878,28 @@ func (c clienteCaddy) base() string {
 	return "http://" + admin
 }
 
+// urlConfig es la raiz de la config. Un GET sobre /config/ siempre resuelve y
+// contesta la config entera (o null si no hay ninguna cargada), asi que leer
+// de ahi no depende de como informe cada version de Caddy sobre un subpath que
+// no existe.
+func (c clienteCaddy) urlConfig() string {
+	return c.base() + "/config/"
+}
+
+// urlServidor es el servidor http dentro de la config.
+func (c clienteCaddy) urlServidor() string {
+	return fmt.Sprintf("%s/config/apps/http/servers/%s", c.base(), c.servidor)
+}
+
+// urlRutas es el array de rutas del servidor.
+func (c clienteCaddy) urlRutas() string {
+	return c.urlServidor() + "/routes"
+}
+
 // urlInsertarAlPrincipio es el indice 0 del array de rutas del servidor: la
 // posicion en la que se inserta la ruta de la app.
 func (c clienteCaddy) urlInsertarAlPrincipio() string {
-	return fmt.Sprintf("%s/config/apps/http/servers/%s/routes/0", c.base(), c.servidor)
+	return c.urlRutas() + "/0"
 }
 
 // rutaCaddy es una ruta del array de rutas de un servidor http de Caddy.
@@ -837,13 +940,235 @@ type upstreamCaddy struct {
 // proyecto. Con PUT sobre .../routes/0 la ruta de la app queda delante, que es
 // la unica posicion en la que puede funcionar.
 func (c clienteCaddy) publicarRutaAntesDelRespaldo(ruta rutaCaddy) error {
-	cuerpo, err := json.Marshal(ruta)
+	// Primero la forma y luego la insercion, siempre en ese orden y siempre
+	// las dos: insertar en el indice 0 solo significa lo que queremos si
+	// routes ya existe y es un array.
+	if err := c.asegurarFormaDeLasRutas(); err != nil {
+		return err
+	}
+	return c.escribir(http.MethodPut, c.urlInsertarAlPrincipio(), ruta, "la ruta")
+}
+
+// asegurarFormaDeLasRutas deja .../servers/<srv>/routes existiendo y siendo un
+// ARRAY antes de que nadie inserte en su indice 0.
+//
+// Hace falta porque sin el array el PUT sobre .../routes/0 no sale bien. Medido
+// contra Caddy 2.10.0 con la config minima {"admin":{...}}: con la clave routes
+// ausente (o sin el servidor) ese PUT contesta HTTP 500 con
+//
+//	{"error":"loading new config: loading http app module: decoding module
+//	config: http: json: cannot unmarshal object into Go struct field
+//	Server.servers.routes of type caddyhttp.RouteList"}
+//
+// y la config se queda intacta. Por dentro si llega a construir
+// "routes": {"0": ...}, pero eso pasa sobre la copia en memoria y, al fallar la
+// carga, Caddy restaura la anterior: no queda nada malformado escrito. El
+// problema es el otro: el primer deploy contra un Caddy virgen se cae con un
+// 500 criptico que no dice que falta un array, justo el dia uno del homelab.
+//
+// La guarda no se apoya en el comportamiento de ninguna version concreta: se
+// lee la config con un GET, se decide aqui, y se crea lo que falte de forma
+// explicita. El camino es el mismo aunque el PUT fuera a funcionar por si solo,
+// que es el caso del array vacio (la cota es idx > len, asi que con un array de
+// 0 elementos el indice 0 entra bien).
+func (c clienteCaddy) asegurarFormaDeLasRutas() error {
+	config, err := c.leerConfig()
 	if err != nil {
-		return fmt.Errorf("no se pudo serializar la ruta %s: %w", ruta.ID, err)
+		return err
 	}
 
-	url := c.urlInsertarAlPrincipio()
-	req, err := http.NewRequest(http.MethodPut, url, bytes.NewReader(cuerpo))
+	switch forma, rutas := formaDeLasRutas(config, c.servidor); forma {
+	case rutasListas:
+		// routes ya es un array, vacio o no: no se toca nada.
+		return nil
+
+	case rutasSinClave:
+		// El servidor existe pero no tiene routes: se crea el array VACIO, y
+		// la insercion de despues ya se hace sobre un array de verdad.
+		return c.crear(c.urlRutas(), []rutaCaddy{}, "el array de rutas vacio")
+
+	case rutasSinServidor:
+		// No hay servidor (ni, puede ser, ninguno de los mapas de encima). Se
+		// crea con su array de rutas vacio. Los niveles de encima (apps, http,
+		// servers) son objetos en la config de Caddy, asi que crearlos como
+		// mapas es lo correcto; el unico que tiene que ser array es routes, y
+		// va explicito.
+		//
+		// Un servidor creado aqui no escucha en ningun sitio: mh no inventa
+		// listen. Si el Caddy del homelab llama a su servidor de otra forma
+		// (un Caddyfile con sitios en puertos distintos da srv1, srv2...),
+		// esto no falla diciendo que no existe, lo crea, y el deploy pareceria
+		// haber ido bien con la ruta colgada de un servidor que no sirve nada.
+		// Por eso se avisa y por eso el nombre es configurable.
+		c.avisar("no habia servidor %q en la config de Caddy y se ha creado sin listen: "+
+			"no servira nada hasta que la config de Caddy diga por donde escucha. "+
+			"Si tu servidor se llama de otra forma, pasalo con --caddy-server o %s",
+			c.servidor, envServidorCaddy)
+		return c.crear(c.urlServidor(),
+			servidorHTTPCaddy{Routes: []rutaCaddy{}}, "el servidor "+c.servidor)
+
+	default:
+		// routes esta, pero no es un array. Aqui no se escribe encima: una
+		// config con esa forma la ha puesto algo o alguien, y machacarla seria
+		// peor que parar.
+		return fmt.Errorf("la config de Caddy tiene apps/http/servers/%s/routes con una forma "+
+			"inesperada (%s en vez de un array): mh no va a escribir encima, "+
+			"revisa la config antes de desplegar", c.servidor, tipoJSON(rutas))
+	}
+}
+
+// formaRutas es en que estado esta el array de rutas en la config que se acaba
+// de leer.
+type formaRutas int
+
+const (
+	rutasListas      formaRutas = iota // routes existe y es un array
+	rutasSinClave                      // el servidor existe y no tiene routes
+	rutasSinServidor                   // el servidor no existe
+	rutasRaras                         // routes existe y no es un array
+)
+
+// formaDeLasRutas mira la config leida, sin preguntarle nada mas a Caddy.
+// Devuelve tambien lo que habia en routes, que es lo que se nombra en el error
+// cuando la forma no es la esperada.
+func formaDeLasRutas(config map[string]any, servidor string) (formaRutas, any) {
+	servidores, ok := mapaEn(config, "apps", "http", "servers")
+	if !ok {
+		return rutasSinServidor, nil
+	}
+	srv, ok := servidores[servidor].(map[string]any)
+	if !ok {
+		return rutasSinServidor, nil
+	}
+
+	rutas, hay := srv["routes"]
+	// Un null explicito cuenta como que no esta: tampoco se puede insertar en
+	// el indice 0 de un null.
+	if !hay || rutas == nil {
+		return rutasSinClave, nil
+	}
+	if _, esArray := rutas.([]any); esArray {
+		return rutasListas, rutas
+	}
+	return rutasRaras, rutas
+}
+
+// mapaEn baja por una cadena de claves y para en cuanto una no esta o no es un
+// objeto.
+func mapaEn(m map[string]any, claves ...string) (map[string]any, bool) {
+	for _, clave := range claves {
+		siguiente, ok := m[clave].(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		m = siguiente
+	}
+	return m, true
+}
+
+// tipoJSON nombra lo que llego en una posicion de la config, para que el error
+// hable de la forma del JSON y no de un tipo de Go.
+func tipoJSON(v any) string {
+	switch v.(type) {
+	case map[string]any:
+		return "un objeto"
+	case []any:
+		return "un array"
+	case string:
+		return "una cadena"
+	case float64:
+		return "un numero"
+	case bool:
+		return "un booleano"
+	case nil:
+		return "null"
+	default:
+		return fmt.Sprintf("%T", v)
+	}
+}
+
+// servidorHTTPCaddy es el servidor minimo que se crea cuando no existe: solo
+// el array de rutas, vacio. mh no inventa listen a proposito: en que puerto
+// escucha Caddy es cosa de la config del homelab, no de un deploy, asi que un
+// servidor creado aqui tiene la forma correcta pero no sirve nada hasta que
+// esa config diga por donde escucha.
+type servidorHTTPCaddy struct {
+	Routes []rutaCaddy `json:"routes"`
+}
+
+// maxConfigCaddy acota la lectura de la config. La de un homelab son unos
+// kilobytes; el limite esta solo para no quedarse leyendo sin fin si al otro
+// lado no hay lo que se espera.
+const maxConfigCaddy = 8 << 20
+
+// leerConfig trae la config entera con un GET sobre /config/. Se lee la raiz,
+// y no el subpath de routes, porque la raiz siempre resuelve: asi la decision
+// se toma mirando el JSON y no interpretando como contesta esta version de
+// Caddy a un path que no existe.
+func (c clienteCaddy) leerConfig() (map[string]any, error) {
+	url := c.urlConfig()
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("no se pudo armar la peticion a la API admin de Caddy (%s): %w", url, err)
+	}
+
+	resp, err := clienteHTTP.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("no se pudo hablar con la API admin de Caddy en %s: %w", c.admin, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return nil, errorDeCaddy(resp, "la lectura de la config")
+	}
+
+	crudo, err := io.ReadAll(io.LimitReader(resp.Body, maxConfigCaddy))
+	if err != nil {
+		return nil, fmt.Errorf("no se pudo leer la config de Caddy desde %s: %w", url, err)
+	}
+
+	// Sin config cargada Caddy contesta null, que es un arbol vacio y no un
+	// error: de ahi se sale creando el servidor.
+	if texto := strings.TrimSpace(string(crudo)); texto == "" || texto == "null" {
+		return nil, nil
+	}
+
+	var config map[string]any
+	if err := json.Unmarshal(crudo, &config); err != nil {
+		return nil, fmt.Errorf("la config que devolvio Caddy en %s no es un objeto JSON: %w", url, err)
+	}
+	return config, nil
+}
+
+// crear hace el PUT que crea una clave que no estaba, y se da por contento si
+// Caddy contesta 409.
+//
+// El 409 es "key already exists" (medido: PUT sobre .../servers/srv0 da 200 la
+// primera vez y 409 con {"error":"[...] key already exists: srv0"} la segunda).
+// Entre el GET que dijo que faltaba y este PUT puede haberla creado otro
+// deploy, y en ese caso la forma ya esta, que es lo unico que se queria: tratar
+// eso como un fallo seria inventarse un error donde no hay ninguno.
+func (c clienteCaddy) crear(url string, cuerpo any, queEs string) error {
+	err := c.escribir(http.MethodPut, url, cuerpo, queEs)
+	if err != nil && errors.Is(err, errYaExiste) {
+		return nil
+	}
+	return err
+}
+
+// errYaExiste marca el 409 de Caddy, para que crear pueda distinguirlo sin
+// mirar el texto del mensaje.
+var errYaExiste = errors.New("la clave ya existe en la config de Caddy")
+
+// escribir manda un cuerpo JSON a la API admin. queEs es como se nombra lo que
+// se estaba escribiendo cuando hay que montar un error.
+func (c clienteCaddy) escribir(metodo, url string, cuerpo any, queEs string) error {
+	crudo, err := json.Marshal(cuerpo)
+	if err != nil {
+		return fmt.Errorf("no se pudo serializar %s: %w", queEs, err)
+	}
+
+	req, err := http.NewRequest(metodo, url, bytes.NewReader(crudo))
 	if err != nil {
 		return fmt.Errorf("no se pudo armar la peticion a la API admin de Caddy (%s): %w", url, err)
 	}
@@ -855,18 +1180,24 @@ func (c clienteCaddy) publicarRutaAntesDelRespaldo(ruta rutaCaddy) error {
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusConflict {
+		// Se envuelve el error de verdad, con su motivo, para que quien no
+		// trate el 409 como exito siga viendo lo que dijo Caddy.
+		return fmt.Errorf("%w: %w", errYaExiste, errorDeCaddy(resp, queEs))
+	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return errorDeCaddy(resp)
+		return errorDeCaddy(resp, queEs)
 	}
 	return nil
 }
 
-// errorDeCaddy arma el error de una respuesta que no es 2xx. Cuando Caddy
-// rechaza algo contesta un JSON con el motivo ({"error":"..."}), y ese motivo
+// errorDeCaddy arma el error de una respuesta que no es 2xx, sea de la ruta o
+// de cualquier otra escritura. Cuando Caddy rechaza algo contesta un JSON con
+// el motivo ({"error":"..."}), y ese motivo
 // dice bastante mas que el codigo de estado, asi que se propaga. Si el cuerpo
 // no es ese JSON no se cae por eso: se mete lo que haya, en una sola linea y
 // acotado a maxCuerpoError.
-func errorDeCaddy(resp *http.Response) error {
+func errorDeCaddy(resp *http.Response, queEs string) error {
 	estado := strings.TrimSpace(resp.Status)
 	if estado == "" {
 		estado = fmt.Sprintf("%d", resp.StatusCode)
@@ -876,21 +1207,21 @@ func errorDeCaddy(resp *http.Response) error {
 	// justo de uno que esta cortado.
 	crudo, errLectura := io.ReadAll(io.LimitReader(resp.Body, maxCuerpoError+1))
 	if errLectura != nil && len(crudo) == 0 {
-		return fmt.Errorf("Caddy rechazo la ruta (%s) y no se pudo leer el cuerpo: %w", estado, errLectura)
+		return fmt.Errorf("Caddy rechazo %s (%s) y no se pudo leer el cuerpo: %w", queEs, estado, errLectura)
 	}
 
 	var cuerpo struct {
 		Error string `json:"error"`
 	}
 	if err := json.Unmarshal(crudo, &cuerpo); err == nil && strings.TrimSpace(cuerpo.Error) != "" {
-		return fmt.Errorf("Caddy rechazo la ruta (%s): %s", estado, enUnaLinea(cuerpo.Error))
+		return fmt.Errorf("Caddy rechazo %s (%s): %s", queEs, estado, enUnaLinea(cuerpo.Error))
 	}
 
 	texto := enUnaLinea(string(crudo))
 	if texto == "" {
-		return fmt.Errorf("Caddy rechazo la ruta (%s) sin dar motivo", estado)
+		return fmt.Errorf("Caddy rechazo %s (%s) sin dar motivo", queEs, estado)
 	}
-	return fmt.Errorf("Caddy rechazo la ruta (%s), respuesta inesperada: %s", estado, texto)
+	return fmt.Errorf("Caddy rechazo %s (%s), respuesta inesperada: %s", queEs, estado, texto)
 }
 
 // enUnaLinea aplasta los espacios de un texto y lo acota a maxCuerpoError,

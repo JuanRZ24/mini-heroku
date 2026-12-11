@@ -1268,16 +1268,35 @@ func TestArrancarConReintentosSobreLaSecuenciaReal(t *testing.T) {
 
 // --- MH-14: cliente de la API admin de Caddy -----------------------------
 
-// caddyFalso imita la parte de la API admin de Caddy que toca este PR: un
-// array de rutas sobre el que un POST ANADE AL FINAL y un PUT sobre un indice
-// INSERTA en esa posicion. Modelar las dos semanticas, y no solo contestar
-// 200, es lo que deja que el test note el orden resultante y, con el, si se
-// hubiera elegido el verbo equivocado.
+// caddyFalso imita la API admin de Caddy sobre un arbol de config de verdad,
+// no solo un array de rutas: hace falta el arbol entero porque el GET de
+// /config/ es lo que mira mh para asegurar la forma antes de insertar.
+//
+// Las semanticas que modela son las de Caddy: un POST sobre un array ANADE AL
+// FINAL y un PUT sobre un indice INSERTA en esa posicion (con la cota
+// idx > len, asi que el indice 0 entra en un array vacio); un PUT sobre una
+// clave la CREA y protesta si ya existe. Modelarlas, y no solo contestar 200,
+// es lo que deja ver en los tests el orden resultante y, con el, si se hubiera
+// elegido el verbo equivocado.
 type caddyFalso struct {
-	rutas      []rutaCaddy
+	// config es el arbol que tiene este Caddy, el mismo que contesta el GET.
+	// Nil es un Caddy sin config cargada, que contesta null.
+	config     map[string]any
 	peticiones []peticionFalsa
 	// estado y cuerpo, si estado no es 0, hacen que se contesten tal cual,
 	// para probar los errores con cuerpo.
+	estado int
+	cuerpo string
+	// configGet, si esta puesta, es lo que contesta el GET en vez de config.
+	// Sirve para montar la carrera: el GET dice que falta algo que ya esta.
+	configGet map[string]any
+	// falloEn hace que una peticion concreta, clavada por "METODO path",
+	// conteste con ese estado y cuerpo. Asi se prueba el error de cada paso
+	// por separado y no solo el de la primera peticion que salga.
+	falloEn map[string]falloFalso
+}
+
+type falloFalso struct {
 	estado int
 	cuerpo string
 }
@@ -1289,7 +1308,10 @@ type peticionFalsa struct {
 	cuerpo string
 }
 
-const rutasDeSrv0 = "/config/apps/http/servers/" + servidorCaddy + "/routes"
+const (
+	servidorDeSrv0 = "/config/apps/http/servers/" + servidorCaddyPorDefecto
+	rutasDeSrv0    = servidorDeSrv0 + "/routes"
+)
 
 func (c *caddyFalso) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	crudo, _ := io.ReadAll(r.Body)
@@ -1306,63 +1328,279 @@ func (c *caddyFalso) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !strings.HasPrefix(r.URL.Path, rutasDeSrv0) {
+	if fallo, hay := c.falloEn[r.Method+" "+r.URL.Path]; hay {
+		w.WriteHeader(fallo.estado)
+		_, _ = io.WriteString(w, fallo.cuerpo)
+		return
+	}
+
+	if r.Method == http.MethodGet {
+		if r.URL.Path != "/config/" {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"error":"unknown config path"}`)
+			return
+		}
+		vista := c.config
+		if c.configGet != nil {
+			vista = c.configGet
+		}
+		w.Header().Set("Content-Type", "application/json")
+		// Sin config cargada, Caddy contesta null.
+		if vista == nil {
+			_, _ = io.WriteString(w, "null")
+			return
+		}
+		_ = json.NewEncoder(w).Encode(vista)
+		return
+	}
+
+	if !strings.HasPrefix(r.URL.Path, "/config/") {
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = io.WriteString(w, `{"error":"unknown config path"}`)
 		return
 	}
-	resto := strings.TrimPrefix(r.URL.Path, rutasDeSrv0)
 
-	var ruta rutaCaddy
-	if err := json.Unmarshal(crudo, &ruta); err != nil {
+	var valor any
+	if err := json.Unmarshal(crudo, &valor); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		fmt.Fprintf(w, `{"error":%q}`, "json decode: "+err.Error())
 		return
 	}
 
-	switch {
-	case r.Method == http.MethodPost && resto == "":
-		// POST sobre el array: al final.
-		c.rutas = append(c.rutas, ruta)
-
-	case r.Method == http.MethodPut && strings.HasPrefix(resto, "/"):
-		// PUT sobre un indice: inserta ahi y empuja el resto.
-		i, err := strconv.Atoi(strings.TrimPrefix(resto, "/"))
-		if err != nil || i < 0 || i > len(c.rutas) {
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = io.WriteString(w, `{"error":"invalid array index"}`)
-			return
-		}
-		c.rutas = append(c.rutas, rutaCaddy{})
-		copy(c.rutas[i+1:], c.rutas[i:])
-		c.rutas[i] = ruta
-
-	default:
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		_, _ = io.WriteString(w, `{"error":"method not allowed"}`)
+	partes := strings.Split(strings.Trim(strings.TrimPrefix(r.URL.Path, "/config/"), "/"), "/")
+	if codigo, motivo := c.aplicar(r.Method, partes, valor); motivo != "" {
+		w.WriteHeader(codigo)
+		fmt.Fprintf(w, `{"error":%q}`, motivo)
 		return
 	}
-
 	w.WriteHeader(http.StatusOK)
 }
 
-func (c *caddyFalso) ids() []string {
+// aplicar escribe en el arbol y devuelve el codigo y el motivo con los que
+// contestaria Caddy, o "" si fue bien. La ultima parte del path decide la
+// semantica: un numero es un indice de array, cualquier otra cosa es una clave.
+func (c *caddyFalso) aplicar(metodo string, partes []string, valor any) (int, string) {
+	if len(partes) == 0 || partes[0] == "" {
+		return http.StatusBadRequest, "empty config path"
+	}
+
+	ultima := partes[len(partes)-1]
+	if idx, err := strconv.Atoi(ultima); err == nil {
+		return c.aplicarEnIndice(metodo, partes[:len(partes)-1], idx, valor)
+	}
+	return c.aplicarEnClave(metodo, partes[:len(partes)-1], ultima, valor)
+}
+
+// errorDeRouteList es, palabra por palabra, lo que contesta Caddy 2.10.0 a un
+// PUT sobre .../routes/0 cuando la clave routes no esta: un 500 que no dice en
+// ningun momento que lo que falta es un array. Por dentro llega a construir
+// "routes": {"0": ...}, pero la carga falla y la config anterior se restaura,
+// asi que no queda nada malformado escrito. Es el 500 criptico, y no una config
+// corrupta, lo que evita la guarda de mh.
+const errorDeRouteList = "loading new config: loading http app module: decoding module config: " +
+	"http: json: cannot unmarshal object into Go struct field Server.servers.routes " +
+	"of type caddyhttp.RouteList"
+
+func (c *caddyFalso) aplicarEnIndice(metodo string, rutaDelArray []string, idx int, valor any) (int, string) {
+	if len(rutaDelArray) == 0 {
+		return http.StatusBadRequest, "cannot index the config root"
+	}
+	padre, motivo := c.bajar(rutaDelArray[:len(rutaDelArray)-1])
+	if motivo != "" {
+		return http.StatusBadRequest, motivo
+	}
+	nombre := rutaDelArray[len(rutaDelArray)-1]
+
+	actual, hay := padre[nombre]
+	if !hay || actual == nil {
+		// La config NO se toca: Caddy restaura la anterior al fallar la carga.
+		return http.StatusInternalServerError, errorDeRouteList
+	}
+
+	arr, ok := actual.([]any)
+	if !ok {
+		return http.StatusInternalServerError, errorDeRouteList
+	}
+	// La cota de Caddy es idx > len, con el > estricto: en un array vacio solo
+	// pasa el indice 0.
+	if idx < 0 || idx > len(arr) {
+		return http.StatusBadRequest, fmt.Sprintf("array index out of bounds: %d", idx)
+	}
+
+	if metodo != http.MethodPut {
+		return http.StatusMethodNotAllowed, "method not allowed on an array index: " + metodo
+	}
+	arr = append(arr, nil)
+	copy(arr[idx+1:], arr[idx:])
+	arr[idx] = valor
+	padre[nombre] = arr
+	return 0, ""
+}
+
+func (c *caddyFalso) aplicarEnClave(metodo string, rutaPadre []string, clave string, valor any) (int, string) {
+	padre, motivo := c.bajar(rutaPadre)
+	if motivo != "" {
+		return http.StatusBadRequest, motivo
+	}
+	actual, hay := padre[clave]
+
+	// POST sobre un array anade al final: es la semantica de Caddy, y es la
+	// que deja escrito en un test por que el verbo de mh no es POST.
+	if arr, esArray := actual.([]any); esArray && metodo == http.MethodPost {
+		padre[clave] = append(arr, valor)
+		return 0, ""
+	}
+
+	switch metodo {
+	case http.MethodPut:
+		if hay && actual != nil {
+			// Medido: 409 con este texto, no un 400.
+			return http.StatusConflict, fmt.Sprintf(
+				"[/config/%s] key already exists: %s",
+				strings.Join(append(rutaPadre, clave), "/"), clave)
+		}
+		padre[clave] = valor
+		return 0, ""
+	case http.MethodPost:
+		padre[clave] = valor
+		return 0, ""
+	default:
+		return http.StatusMethodNotAllowed, "method not allowed: " + metodo
+	}
+}
+
+// bajar llega al mapa que cuelga de una cadena de claves, creando los niveles
+// que falten. Crearlos como mapas es correcto: apps, http y servers son
+// objetos en la config de Caddy. El unico que tiene que ser array es routes, y
+// por eso un indice nunca pasa por aqui.
+func (c *caddyFalso) bajar(claves []string) (map[string]any, string) {
+	if c.config == nil {
+		c.config = map[string]any{}
+	}
+	m := c.config
+	for _, clave := range claves {
+		actual, hay := m[clave]
+		if !hay || actual == nil {
+			nuevo := map[string]any{}
+			m[clave] = nuevo
+			m = nuevo
+			continue
+		}
+		mapa, ok := actual.(map[string]any)
+		if !ok {
+			return nil, clave + " is not an object"
+		}
+		m = mapa
+	}
+	return m, ""
+}
+
+// rutasDeLaConfig saca el array de rutas tal y como quedo. Falla el test si
+// routes no quedo siendo un array.
+func (c *caddyFalso) rutasDeLaConfig(t *testing.T) []rutaCaddy {
+	t.Helper()
+	servidores, ok := mapaEn(c.config, "apps", "http", "servers")
+	if !ok {
+		t.Fatalf("la config no tiene apps/http/servers: %v", c.config)
+	}
+	srv, ok := servidores[servidorCaddyPorDefecto].(map[string]any)
+	if !ok {
+		t.Fatalf("la config no tiene el servidor %s: %v", servidorCaddyPorDefecto, servidores)
+	}
+	arr, ok := srv["routes"].([]any)
+	if !ok {
+		t.Fatalf("routes quedo como %s y no como un array: %v", tipoJSON(srv["routes"]), srv["routes"])
+	}
+
+	crudo, err := json.Marshal(arr)
+	if err != nil {
+		t.Fatalf("Marshal de las rutas dio error: %v", err)
+	}
+	var rutas []rutaCaddy
+	if err := json.Unmarshal(crudo, &rutas); err != nil {
+		t.Fatalf("Unmarshal de las rutas dio error: %v", err)
+	}
+	return rutas
+}
+
+func (c *caddyFalso) ids(t *testing.T) []string {
+	t.Helper()
 	var ids []string
-	for _, r := range c.rutas {
+	for _, r := range c.rutasDeLaConfig(t) {
 		ids = append(ids, r.ID)
 	}
 	return ids
 }
 
-// caddyDePrueba levanta el Caddy falso y devuelve un cliente apuntado a el. La
-// direccion sale del propio httptest.Server: el cliente no sabe que no esta
-// hablando con Caddy.
-func caddyDePrueba(t *testing.T, iniciales ...rutaCaddy) (*caddyFalso, clienteCaddy) {
+// secuencia es el "METODO path" de cada peticion que llego, en orden, para
+// poder afirmar la secuencia entera y no solo la ultima llamada.
+func (c *caddyFalso) secuencia() []string {
+	var s []string
+	for _, p := range c.peticiones {
+		s = append(s, p.metodo+" "+p.ruta)
+	}
+	return s
+}
+
+// comoMapa pasa una ruta por JSON para meterla en el arbol del falso igual que
+// la tendria Caddy.
+func comoMapa(t *testing.T, ruta rutaCaddy) map[string]any {
 	t.Helper()
-	falso := &caddyFalso{rutas: iniciales}
+	crudo, err := json.Marshal(ruta)
+	if err != nil {
+		t.Fatalf("Marshal dio error: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(crudo, &m); err != nil {
+		t.Fatalf("Unmarshal dio error: %v", err)
+	}
+	return m
+}
+
+// --- los tres estados del dia uno ---------------------------------------
+
+// configConRutas es un Caddy ya configurado: srv0 con su array de rutas, vacio
+// si no se le pasa ninguna.
+func configConRutas(t *testing.T, rutas ...rutaCaddy) map[string]any {
+	t.Helper()
+	arr := []any{}
+	for _, r := range rutas {
+		arr = append(arr, comoMapa(t, r))
+	}
+	return map[string]any{"apps": map[string]any{"http": map[string]any{
+		"servers": map[string]any{servidorCaddyPorDefecto: map[string]any{
+			"listen": []any{":443"},
+			"routes": arr,
+		}},
+	}}}
+}
+
+// configSinRutas es srv0 existiendo pero sin la clave routes: el caso en el que
+// el PUT sobre routes/0 se cae con el 500 de RouteList.
+func configSinRutas() map[string]any {
+	return map[string]any{"apps": map[string]any{"http": map[string]any{
+		"servers": map[string]any{servidorCaddyPorDefecto: map[string]any{
+			"listen": []any{":443"},
+		}},
+	}}}
+}
+
+// configSinServidor es un Caddy con la app http levantada y sin srv0.
+func configSinServidor() map[string]any {
+	return map[string]any{"apps": map[string]any{"http": map[string]any{
+		"servers": map[string]any{},
+	}}}
+}
+
+// caddyDePrueba levanta el Caddy falso con la config que se le pase y devuelve
+// un cliente apuntado a el. La direccion sale del propio httptest.Server: el
+// cliente no sabe que no esta hablando con Caddy.
+func caddyDePrueba(t *testing.T, config map[string]any) (*caddyFalso, clienteCaddy) {
+	t.Helper()
+	falso := &caddyFalso{config: config}
 	srv := httptest.NewServer(falso)
 	t.Cleanup(srv.Close)
-	return falso, nuevoClienteCaddy(strings.TrimPrefix(srv.URL, "http://"))
+	return falso, nuevoClienteCaddy(strings.TrimPrefix(srv.URL, "http://"), servidorCaddyPorDefecto)
 }
 
 // rutaRespaldoDePrueba imita el respaldo 404 de MH-16, que no entra en este PR:
@@ -1377,16 +1615,18 @@ func rutaRespaldoDePrueba() rutaCaddy {
 }
 
 func TestPublicarRutaUsaPutSobreElIndiceCero(t *testing.T) {
-	falso, caddy := caddyDePrueba(t)
+	falso, caddy := caddyDePrueba(t, configConRutas(t))
 
 	if err := caddy.publicarRutaAntesDelRespaldo(rutaDeApp("app", "app.juanrz24.dev", "127.0.0.1:49213")); err != nil {
 		t.Fatalf("publicarRutaAntesDelRespaldo dio error: %v", err)
 	}
 
-	if len(falso.peticiones) != 1 {
-		t.Fatalf("peticiones = %d, se esperaba 1: %+v", len(falso.peticiones), falso.peticiones)
+	// Sobre un Caddy ya configurado son dos: el GET que asegura la forma y el
+	// PUT que inserta.
+	if quiero := []string{"GET /config/", "PUT " + rutasDeSrv0 + "/0"}; !iguales(falso.secuencia(), quiero) {
+		t.Fatalf("secuencia = %v, se esperaba %v", falso.secuencia(), quiero)
 	}
-	p := falso.peticiones[0]
+	p := falso.peticiones[len(falso.peticiones)-1]
 
 	// PUT sobre un indice inserta; POST sobre el array anade al final, detras
 	// del respaldo, y entonces todo contesta 404.
@@ -1405,14 +1645,14 @@ func TestPublicarRutaUsaPutSobreElIndiceCero(t *testing.T) {
 // con POST quedaria detras y el respaldo se tragaria el trafico.
 func TestPublicarRutaQuedaDelanteDelRespaldo(t *testing.T) {
 	t.Run("put inserta delante", func(t *testing.T) {
-		falso, caddy := caddyDePrueba(t, rutaRespaldoDePrueba())
+		falso, caddy := caddyDePrueba(t, configConRutas(t, rutaRespaldoDePrueba()))
 
 		if err := caddy.publicarRutaAntesDelRespaldo(
 			rutaDeApp("tareas", "tareas.juanrz24.dev", "127.0.0.1:49213")); err != nil {
 			t.Fatalf("publicarRutaAntesDelRespaldo dio error: %v", err)
 		}
 
-		ids := falso.ids()
+		ids := falso.ids(t)
 		quiero := []string{"mh-tareas", "mh-respaldo-404"}
 		if len(ids) != len(quiero) || ids[0] != quiero[0] || ids[1] != quiero[1] {
 			t.Fatalf("orden = %v, se esperaba %v: la ruta de la app tiene que ir ANTES del respaldo", ids, quiero)
@@ -1422,7 +1662,7 @@ func TestPublicarRutaQuedaDelanteDelRespaldo(t *testing.T) {
 	t.Run("post dejaria la app detras del respaldo", func(t *testing.T) {
 		// No se llama al cliente: se hace el POST a mano sobre el mismo falso
 		// para dejar escrito en un test por que el verbo no es POST.
-		falso, caddy := caddyDePrueba(t, rutaRespaldoDePrueba())
+		falso, caddy := caddyDePrueba(t, configConRutas(t, rutaRespaldoDePrueba()))
 
 		cuerpo, err := json.Marshal(rutaDeApp("tareas", "tareas.juanrz24.dev", "127.0.0.1:49213"))
 		if err != nil {
@@ -1434,7 +1674,7 @@ func TestPublicarRutaQuedaDelanteDelRespaldo(t *testing.T) {
 		}
 		defer resp.Body.Close()
 
-		ids := falso.ids()
+		ids := falso.ids(t)
 		if len(ids) != 2 || ids[0] != "mh-respaldo-404" {
 			t.Fatalf("orden = %v, con POST se esperaba el respaldo delante", ids)
 		}
@@ -1442,9 +1682,15 @@ func TestPublicarRutaQuedaDelanteDelRespaldo(t *testing.T) {
 }
 
 func TestPublicarRutaPropagaElMotivoDelCuerpoJSON(t *testing.T) {
-	falso, caddy := caddyDePrueba(t)
-	falso.estado = http.StatusBadRequest
-	falso.cuerpo = `{"error":"loading new config: http.handlers.reverse_proxy: invalid dial address"}`
+	falso, caddy := caddyDePrueba(t, configConRutas(t))
+	// El fallo va clavado en el PUT que inserta la ruta, para que lo que se
+	// pruebe sea el error de ese paso y no el de la lectura de la config.
+	falso.falloEn = map[string]falloFalso{
+		"PUT " + rutasDeSrv0 + "/0": {
+			estado: http.StatusBadRequest,
+			cuerpo: `{"error":"loading new config: http.handlers.reverse_proxy: invalid dial address"}`,
+		},
+	}
 
 	err := caddy.publicarRutaAntesDelRespaldo(rutaDeApp("app", "app.juanrz24.dev", "x"))
 	if err == nil {
@@ -1500,7 +1746,7 @@ func TestPublicarRutaConCuerpoQueNoEsElJSONEsperado(t *testing.T) {
 
 	for _, c := range casos {
 		t.Run(c.nombre, func(t *testing.T) {
-			falso, caddy := caddyDePrueba(t)
+			falso, caddy := caddyDePrueba(t, configConRutas(t))
 			falso.estado = c.estado
 			falso.cuerpo = c.cuerpo
 
@@ -1518,7 +1764,7 @@ func TestPublicarRutaConCuerpoQueNoEsElJSONEsperado(t *testing.T) {
 
 // Un cuerpo enorme no se mete entero en el mensaje de error.
 func TestPublicarRutaAcotaElCuerpoDelError(t *testing.T) {
-	falso, caddy := caddyDePrueba(t)
+	falso, caddy := caddyDePrueba(t, configConRutas(t))
 	falso.estado = http.StatusInternalServerError
 	falso.cuerpo = strings.Repeat("x", 50_000)
 
@@ -1562,7 +1808,7 @@ func TestClienteHTTPEsSustituible(t *testing.T) {
 	clienteHTTP = &http.Client{Transport: transporteRoto{}}
 	t.Cleanup(func() { clienteHTTP = anterior })
 
-	caddy := nuevoClienteCaddy("caddy.interno:2019")
+	caddy := nuevoClienteCaddy("caddy.interno:2019", servidorCaddyPorDefecto)
 	err := caddy.publicarRutaAntesDelRespaldo(rutaDeApp("app", "app.juanrz24.dev", "127.0.0.1:1"))
 	if err == nil {
 		t.Fatal("sin red deberia dar error")
@@ -1586,7 +1832,7 @@ func TestBaseDelClienteCaddy(t *testing.T) {
 
 	for _, c := range casos {
 		t.Run(c.admin, func(t *testing.T) {
-			if b := nuevoClienteCaddy(c.admin).base(); b != c.base {
+			if b := nuevoClienteCaddy(c.admin, servidorCaddyPorDefecto).base(); b != c.base {
 				t.Errorf("base() = %q, se esperaba %q", b, c.base)
 			}
 		})
@@ -2032,15 +2278,540 @@ func TestDesplegarImagenNombraElContenedorSiFallaLaPublicacion(t *testing.T) {
 func TestDesplegarImagenContraCaddyFalso(t *testing.T) {
 	d := &dockerFalso{salidaInspect: `{"3000/tcp":{}}`, idCreado: "abcdef123456"}
 	d.instalar(t)
-	falso, caddy := caddyDePrueba(t, rutaRespaldoDePrueba())
+	falso, caddy := caddyDePrueba(t, configConRutas(t, rutaRespaldoDePrueba()))
 
 	if _, err := desplegarImagen("mh/app:abc", "app", "app.juanrz24.dev", opcionesDePrueba(),
 		caddy.publicarRutaAntesDelRespaldo); err != nil {
 		t.Fatalf("desplegarImagen dio error: %v", err)
 	}
 
-	ids := falso.ids()
+	ids := falso.ids(t)
 	if len(ids) != 2 || ids[0] != "mh-app" || ids[1] != "mh-respaldo-404" {
 		t.Fatalf("orden = %v, se esperaba [mh-app mh-respaldo-404]", ids)
+	}
+}
+
+// --- MH-14: asegurar la forma del array antes de insertar ----------------
+
+// iguales compara dos listas de texto, que es lo que hacen falta para afirmar
+// la secuencia de peticiones.
+func iguales(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// Sin el array, el PUT sobre routes/0 se cae con un 500 que no menciona ningun
+// array (medido en Caddy 2.10.0, y dejando la config intacta). Por eso mh lee la
+// config, crea lo que falte y solo entonces inserta; y lo hace igual en todos
+// los casos, tambien cuando el PUT iba a funcionar por si solo.
+func TestPublicarRutaAseguraLaFormaAntesDeInsertar(t *testing.T) {
+	casos := []struct {
+		nombre    string
+		config    func(*testing.T) map[string]any
+		secuencia []string
+		// cuerpoCreacion es lo que tiene que llevar la peticion que crea la
+		// forma, cuando hay alguna.
+		cuerpoCreacion string
+	}{
+		{
+			nombre:    "routes ya es un array vacio: no hay nada que crear",
+			config:    func(t *testing.T) map[string]any { return configConRutas(t) },
+			secuencia: []string{"GET /config/", "PUT " + rutasDeSrv0 + "/0"},
+		},
+		{
+			nombre:    "routes ya tiene rutas: tampoco se toca",
+			config:    func(t *testing.T) map[string]any { return configConRutas(t, rutaRespaldoDePrueba()) },
+			secuencia: []string{"GET /config/", "PUT " + rutasDeSrv0 + "/0"},
+		},
+		{
+			nombre:         "sin la clave routes: se crea el array vacio",
+			config:         func(*testing.T) map[string]any { return configSinRutas() },
+			secuencia:      []string{"GET /config/", "PUT " + rutasDeSrv0, "PUT " + rutasDeSrv0 + "/0"},
+			cuerpoCreacion: "[]",
+		},
+		{
+			nombre:         "sin srv0: se crea el servidor con su array vacio",
+			config:         func(*testing.T) map[string]any { return configSinServidor() },
+			secuencia:      []string{"GET /config/", "PUT " + servidorDeSrv0, "PUT " + rutasDeSrv0 + "/0"},
+			cuerpoCreacion: `{"routes":[]}`,
+		},
+		{
+			nombre:         "sin ninguna config cargada",
+			config:         func(*testing.T) map[string]any { return nil },
+			secuencia:      []string{"GET /config/", "PUT " + servidorDeSrv0, "PUT " + rutasDeSrv0 + "/0"},
+			cuerpoCreacion: `{"routes":[]}`,
+		},
+	}
+
+	for _, c := range casos {
+		t.Run(c.nombre, func(t *testing.T) {
+			falso, caddy := caddyDePrueba(t, c.config(t))
+
+			if err := caddy.publicarRutaAntesDelRespaldo(
+				rutaDeApp("app", "app.juanrz24.dev", "127.0.0.1:49213")); err != nil {
+				t.Fatalf("publicarRutaAntesDelRespaldo dio error: %v", err)
+			}
+
+			if !iguales(falso.secuencia(), c.secuencia) {
+				t.Fatalf("secuencia = %v, se esperaba %v", falso.secuencia(), c.secuencia)
+			}
+			// Se lee primero y se escribe despues, nunca al reves.
+			if falso.peticiones[0].metodo != http.MethodGet {
+				t.Errorf("la primera peticion fue %s: la forma se asegura antes de escribir",
+					falso.peticiones[0].metodo)
+			}
+			if c.cuerpoCreacion != "" && falso.peticiones[1].cuerpo != c.cuerpoCreacion {
+				t.Errorf("cuerpo de la creacion = %q, se esperaba %q",
+					falso.peticiones[1].cuerpo, c.cuerpoCreacion)
+			}
+
+			// Y en los cinco casos routes acaba siendo un array de verdad con
+			// la ruta de la app delante.
+			ids := falso.ids(t)
+			if len(ids) == 0 || ids[0] != "mh-app" {
+				t.Errorf("ids = %v, se esperaba mh-app al principio", ids)
+			}
+		})
+	}
+}
+
+// Si routes esta pero no es un array, no se escribe encima: se para.
+func TestPublicarRutaNoEscribeSiRoutesTieneFormaRara(t *testing.T) {
+	casos := []struct {
+		nombre, tipo string
+		valor        any
+	}{
+		{"un objeto", "un objeto", map[string]any{"0": map[string]any{"@id": "mh-otra"}}},
+		{"una cadena", "una cadena", "ni idea"},
+		{"un numero", "un numero", 7.0},
+	}
+
+	for _, c := range casos {
+		t.Run(c.nombre, func(t *testing.T) {
+			config := configSinRutas()
+			servidores, _ := mapaEn(config, "apps", "http", "servers")
+			servidores[servidorCaddyPorDefecto].(map[string]any)["routes"] = c.valor
+			falso, caddy := caddyDePrueba(t, config)
+
+			err := caddy.publicarRutaAntesDelRespaldo(rutaDeApp("app", "app.juanrz24.dev", "127.0.0.1:1"))
+			if err == nil {
+				t.Fatal("con routes de otra forma habria que parar, no escribir encima")
+			}
+			for _, trozo := range []string{"forma inesperada", c.tipo, "no va a escribir encima"} {
+				if !strings.Contains(err.Error(), trozo) {
+					t.Errorf("error = %q, deberia contener %q", err, trozo)
+				}
+			}
+
+			// Lo importante: no se mando ninguna escritura.
+			if quiero := []string{"GET /config/"}; !iguales(falso.secuencia(), quiero) {
+				t.Errorf("secuencia = %v, se esperaba solo %v: no se puede escribir nada",
+					falso.secuencia(), quiero)
+			}
+		})
+	}
+}
+
+// El otro lado del hallazgo, medido contra Caddy 2.10.0: sin asegurar la forma,
+// el PUT a pelo sobre routes/0 con la clave ausente da un 500 que no menciona
+// el array, y la config se queda intacta. Queda escrito aqui para fijar de que
+// protege la guarda, y que lo que protege es el mensaje y el deploy, no una
+// config corrupta.
+func TestPutDirectoSobreRoutesAusenteDaUn500YNoTocaLaConfig(t *testing.T) {
+	falso, caddy := caddyDePrueba(t, configSinRutas())
+	antes := fmt.Sprintf("%v", falso.config)
+
+	cuerpo, err := json.Marshal(rutaDeApp("app", "app.juanrz24.dev", "127.0.0.1:49213"))
+	if err != nil {
+		t.Fatalf("Marshal dio error: %v", err)
+	}
+	req, err := http.NewRequest(http.MethodPut, caddy.urlInsertarAlPrincipio(), bytes.NewReader(cuerpo))
+	if err != nil {
+		t.Fatalf("NewRequest dio error: %v", err)
+	}
+	resp, err := clienteHTTP.Do(req)
+	if err != nil {
+		t.Fatalf("PUT dio error: %v", err)
+	}
+	defer resp.Body.Close()
+	crudo, _ := io.ReadAll(resp.Body)
+
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Errorf("estado = %d, se esperaba 500", resp.StatusCode)
+	}
+	// El mensaje no dice en ningun momento que falte un array: de ahi lo de
+	// criptico.
+	if !strings.Contains(string(crudo), "caddyhttp.RouteList") {
+		t.Errorf("cuerpo = %s, se esperaba el error de RouteList", crudo)
+	}
+	if despues := fmt.Sprintf("%v", falso.config); despues != antes {
+		t.Errorf("la config cambio:\nantes:   %s\ndespues: %s", antes, despues)
+	}
+
+	// Y con la guarda, el mismo Caddy acepta el deploy.
+	if err := caddy.publicarRutaAntesDelRespaldo(
+		rutaDeApp("app", "app.juanrz24.dev", "127.0.0.1:49213")); err != nil {
+		t.Fatalf("con la guarda deberia funcionar: %v", err)
+	}
+	if ids := falso.ids(t); len(ids) != 1 || ids[0] != "mh-app" {
+		t.Errorf("ids = %v, se esperaba [mh-app]", ids)
+	}
+}
+
+// Medido: el PUT que crea el servidor da 200 la primera vez y 409 la segunda.
+// Si entre el GET y la creacion se ha colado otro deploy, la forma ya esta, que
+// es lo unico que se queria: el 409 es exito.
+func TestPublicarRutaTrataEl409ComoExito(t *testing.T) {
+	casos := []struct {
+		nombre    string
+		real      func(*testing.T) map[string]any
+		vista     map[string]any
+		secuencia []string
+	}{
+		{
+			nombre:    "el servidor ya lo creo otro deploy",
+			real:      func(t *testing.T) map[string]any { return configConRutas(t) },
+			vista:     configSinServidor(),
+			secuencia: []string{"GET /config/", "PUT " + servidorDeSrv0, "PUT " + rutasDeSrv0 + "/0"},
+		},
+		{
+			nombre:    "el array de rutas ya lo creo otro deploy",
+			real:      func(t *testing.T) map[string]any { return configConRutas(t) },
+			vista:     configSinRutas(),
+			secuencia: []string{"GET /config/", "PUT " + rutasDeSrv0, "PUT " + rutasDeSrv0 + "/0"},
+		},
+	}
+
+	for _, c := range casos {
+		t.Run(c.nombre, func(t *testing.T) {
+			falso, caddy := caddyDePrueba(t, c.real(t))
+			// El GET ve una config vieja; el arbol de verdad ya tiene la clave,
+			// asi que el PUT de creacion choca con un 409.
+			falso.configGet = c.vista
+
+			if err := caddy.publicarRutaAntesDelRespaldo(
+				rutaDeApp("app", "app.juanrz24.dev", "127.0.0.1:49213")); err != nil {
+				t.Fatalf("un 409 al crear es exito, no fallo: %v", err)
+			}
+			if !iguales(falso.secuencia(), c.secuencia) {
+				t.Fatalf("secuencia = %v, se esperaba %v", falso.secuencia(), c.secuencia)
+			}
+			if ids := falso.ids(t); len(ids) != 1 || ids[0] != "mh-app" {
+				t.Errorf("ids = %v, se esperaba [mh-app]", ids)
+			}
+		})
+	}
+}
+
+// Un 409 en el PUT de la ruta en si no es exito: ahi no se estaba creando una
+// clave, se estaba insertando en el array.
+func TestPublicarRutaNoSeTragaUn409AlInsertar(t *testing.T) {
+	falso, caddy := caddyDePrueba(t, configConRutas(t))
+	// Clavado en el PUT que inserta: ahi un 409 no es "ya estaba la clave",
+	// porque no se estaba creando ninguna.
+	falso.falloEn = map[string]falloFalso{
+		"PUT " + rutasDeSrv0 + "/0": {estado: http.StatusConflict, cuerpo: `{"error":"algo choco"}`},
+	}
+
+	err := caddy.publicarRutaAntesDelRespaldo(rutaDeApp("app", "app.juanrz24.dev", "127.0.0.1:1"))
+	if err == nil {
+		t.Fatal("un 409 al insertar tiene que seguir siendo un error")
+	}
+	if !strings.Contains(err.Error(), "algo choco") {
+		t.Errorf("error = %q, deberia traer el motivo de Caddy", err)
+	}
+}
+
+// Crear el servidor desde cero deja una ruta colgada de algo que no escucha en
+// ningun sitio, asi que hay que avisar y decir como apuntar al servidor real.
+func TestAvisaAlCrearElServidor(t *testing.T) {
+	var avisos bytes.Buffer
+	falso, caddy := caddyDePrueba(t, configSinServidor())
+	caddy.avisos = &avisos
+
+	if err := caddy.publicarRutaAntesDelRespaldo(
+		rutaDeApp("app", "app.juanrz24.dev", "127.0.0.1:49213")); err != nil {
+		t.Fatalf("publicarRutaAntesDelRespaldo dio error: %v", err)
+	}
+	// El aviso no impide el deploy: la ruta queda publicada.
+	if ids := falso.ids(t); len(ids) != 1 || ids[0] != "mh-app" {
+		t.Errorf("ids = %v, se esperaba [mh-app]", ids)
+	}
+
+	for _, trozo := range []string{"srv0", "listen", "--caddy-server", envServidorCaddy} {
+		if !strings.Contains(avisos.String(), trozo) {
+			t.Errorf("aviso = %q, deberia contener %q", avisos.String(), trozo)
+		}
+	}
+}
+
+// Si el servidor ya estaba, no hay nada que avisar.
+func TestNoAvisaSiElServidorYaEstaba(t *testing.T) {
+	var avisos bytes.Buffer
+	_, caddy := caddyDePrueba(t, configConRutas(t))
+	caddy.avisos = &avisos
+
+	if err := caddy.publicarRutaAntesDelRespaldo(
+		rutaDeApp("app", "app.juanrz24.dev", "127.0.0.1:49213")); err != nil {
+		t.Fatalf("publicarRutaAntesDelRespaldo dio error: %v", err)
+	}
+	if avisos.Len() != 0 {
+		t.Errorf("aviso = %q, se esperaba ninguno", avisos.String())
+	}
+}
+
+// El nombre del servidor es configurable: un Caddyfile con sitios en puertos
+// distintos da srv1, srv2..., y mh tiene que poder apuntar al que sea.
+func TestServidorCaddyConfigurable(t *testing.T) {
+	limpiarEntornoMH(t)
+	t.Setenv(envServidorCaddy, "")
+
+	o, err := parsearDeploy([]string{"--caddy-server", "srv2", "app"})
+	if err != nil {
+		t.Fatalf("parsearDeploy dio error: %v", err)
+	}
+	if o.servidorCaddy != "srv2" {
+		t.Fatalf("servidorCaddy = %q, se esperaba srv2", o.servidorCaddy)
+	}
+
+	// Y la URL que se usa es la de ese servidor, no la de srv0.
+	falso := &caddyFalso{config: nil}
+	srv := httptest.NewServer(falso)
+	t.Cleanup(srv.Close)
+	caddy := nuevoClienteCaddy(strings.TrimPrefix(srv.URL, "http://"), o.servidorCaddy)
+	caddy.avisos = io.Discard
+
+	if err := caddy.publicarRutaAntesDelRespaldo(
+		rutaDeApp("app", "app.juanrz24.dev", "127.0.0.1:1")); err != nil {
+		t.Fatalf("publicarRutaAntesDelRespaldo dio error: %v", err)
+	}
+	for _, p := range falso.secuencia() {
+		if strings.Contains(p, "/servers/srv0") {
+			t.Errorf("se hablo de srv0 habiendo pedido srv2: %v", falso.secuencia())
+		}
+	}
+	if quiero := "PUT /config/apps/http/servers/srv2/routes/0"; falso.secuencia()[len(falso.secuencia())-1] != quiero {
+		t.Errorf("ultima peticion = %q, se esperaba %q", falso.secuencia()[len(falso.secuencia())-1], quiero)
+	}
+}
+
+func TestServidorCaddyDeLaVariableYRechazos(t *testing.T) {
+	t.Run("de la variable", func(t *testing.T) {
+		limpiarEntornoMH(t)
+		t.Setenv(envServidorCaddy, "srv7")
+		o, err := parsearDeploy([]string{"app"})
+		if err != nil {
+			t.Fatalf("parsearDeploy dio error: %v", err)
+		}
+		if o.servidorCaddy != "srv7" {
+			t.Errorf("servidorCaddy = %q, se esperaba srv7", o.servidorCaddy)
+		}
+	})
+
+	t.Run("por defecto", func(t *testing.T) {
+		limpiarEntornoMH(t)
+		t.Setenv(envServidorCaddy, "")
+		o, err := parsearDeploy([]string{"app"})
+		if err != nil {
+			t.Fatalf("parsearDeploy dio error: %v", err)
+		}
+		if o.servidorCaddy != servidorCaddyPorDefecto {
+			t.Errorf("servidorCaddy = %q, se esperaba %q", o.servidorCaddy, servidorCaddyPorDefecto)
+		}
+	})
+
+	// El nombre va metido en la URL de la API: con una barra dentro, la
+	// peticion iria a otro sitio.
+	for _, malo := range []string{"", "srv0/routes", "srv 0", "a#b", "a?b"} {
+		t.Run("rechaza "+malo, func(t *testing.T) {
+			limpiarEntornoMH(t)
+			t.Setenv(envServidorCaddy, "")
+			if _, err := parsearDeploy([]string{"--caddy-server", malo, "app"}); err == nil {
+				t.Errorf("--caddy-server %q deberia fallar", malo)
+			}
+		})
+	}
+}
+
+// El dominio base se valida como el nombre de la app: si no, "foo bar" da el
+// host "app.foo bar" y un matcher al que no llega nadie.
+func TestComprobarDominioBase(t *testing.T) {
+	for _, base := range []string{"juanrz24.dev", "ejemplo.test", "a.b.c.dev", "local", "juanrz24.dev."} {
+		if err := comprobarDominioBase(base); err != nil {
+			t.Errorf("comprobarDominioBase(%q) dio error: %v", base, err)
+		}
+	}
+	for _, base := range []string{"", "foo bar", "foo_bar.dev", "-foo.dev", "foo-.dev", "foo..dev", ".dev",
+		"foo/bar.dev", strings.Repeat("a", 64) + ".dev"} {
+		if err := comprobarDominioBase(base); err == nil {
+			t.Errorf("comprobarDominioBase(%q) no dio error", base)
+		}
+	}
+}
+
+func TestParsearDeployRechazaDominioBaseInvalido(t *testing.T) {
+	limpiarEntornoMH(t)
+	_, err := parsearDeploy([]string{"--base-domain", "foo bar", "app"})
+	if err == nil {
+		t.Fatal("un --base-domain con un espacio deberia fallar")
+	}
+	if !strings.Contains(err.Error(), "foo bar") {
+		t.Errorf("error = %q, deberia nombrar el dominio", err)
+	}
+}
+
+func TestFormaDeLasRutas(t *testing.T) {
+	conRoutes := func(v any) map[string]any {
+		return map[string]any{"apps": map[string]any{"http": map[string]any{
+			"servers": map[string]any{servidorCaddyPorDefecto: map[string]any{"routes": v}},
+		}}}
+	}
+
+	casos := []struct {
+		nombre string
+		config map[string]any
+		forma  formaRutas
+	}{
+		{"array vacio", conRoutes([]any{}), rutasListas},
+		{"array con cosas", conRoutes([]any{map[string]any{}}), rutasListas},
+		{"routes null", conRoutes(nil), rutasSinClave},
+		{"routes objeto", conRoutes(map[string]any{"0": map[string]any{}}), rutasRaras},
+		{"routes cadena", conRoutes("x"), rutasRaras},
+		{"sin la clave routes", configSinRutas(), rutasSinClave},
+		{"sin srv0", configSinServidor(), rutasSinServidor},
+		{"sin config", nil, rutasSinServidor},
+		{"sin apps", map[string]any{}, rutasSinServidor},
+		{"apps no es objeto", map[string]any{"apps": "x"}, rutasSinServidor},
+		{"srv0 no es objeto", map[string]any{"apps": map[string]any{"http": map[string]any{
+			"servers": map[string]any{servidorCaddyPorDefecto: "x"}}}}, rutasSinServidor},
+	}
+
+	for _, c := range casos {
+		t.Run(c.nombre, func(t *testing.T) {
+			if forma, _ := formaDeLasRutas(c.config, servidorCaddyPorDefecto); forma != c.forma {
+				t.Errorf("formaDeLasRutas = %d, se esperaba %d", forma, c.forma)
+			}
+		})
+	}
+}
+
+// Un fallo al asegurar la forma para el deploy ahi: no se intenta insertar en
+// un array que no se sabe si existe.
+func TestPublicarRutaParaSiFallaLaCreacion(t *testing.T) {
+	falso, caddy := caddyDePrueba(t, configSinRutas())
+	falso.falloEn = map[string]falloFalso{
+		"PUT " + rutasDeSrv0: {
+			estado: http.StatusInternalServerError,
+			cuerpo: `{"error":"loading new config: algo se rompio al crear routes"}`,
+		},
+	}
+
+	err := caddy.publicarRutaAntesDelRespaldo(rutaDeApp("app", "app.juanrz24.dev", "127.0.0.1:1"))
+	if err == nil {
+		t.Fatal("si no se puede asegurar la forma, publicar deberia fallar")
+	}
+	if !strings.Contains(err.Error(), "algo se rompio al crear routes") {
+		t.Errorf("error = %q, deberia traer el motivo de Caddy", err)
+	}
+	// La lectura y el intento de creacion, y nada mas: no se llega al PUT del
+	// indice 0.
+	if quiero := []string{"GET /config/", "PUT " + rutasDeSrv0}; !iguales(falso.secuencia(), quiero) {
+		t.Errorf("secuencia = %v, se esperaba %v: no se puede insertar sin array", falso.secuencia(), quiero)
+	}
+}
+
+// Si no se puede leer la config, se dice que fue leyendo la config: es el
+// primer paso y conviene que el mensaje lo situe.
+func TestPublicarRutaDiceCuandoFallaLaLecturaDeLaConfig(t *testing.T) {
+	falso, caddy := caddyDePrueba(t, configConRutas(t))
+	falso.falloEn = map[string]falloFalso{
+		"GET /config/": {estado: http.StatusInternalServerError, cuerpo: `{"error":"no se puede leer"}`},
+	}
+
+	err := caddy.publicarRutaAntesDelRespaldo(rutaDeApp("app", "app.juanrz24.dev", "127.0.0.1:1"))
+	if err == nil {
+		t.Fatal("si falla el GET, publicar deberia fallar")
+	}
+	for _, trozo := range []string{"la lectura de la config", "no se puede leer"} {
+		if !strings.Contains(err.Error(), trozo) {
+			t.Errorf("error = %q, deberia contener %q", err, trozo)
+		}
+	}
+	if quiero := []string{"GET /config/"}; !iguales(falso.secuencia(), quiero) {
+		t.Errorf("secuencia = %v, se esperaba solo %v", falso.secuencia(), quiero)
+	}
+}
+
+// Caddy puede contestar una config que no sea un objeto JSON; eso se dice, no
+// se interpreta.
+func TestPublicarRutaConConfigQueNoEsUnObjeto(t *testing.T) {
+	falso, caddy := caddyDePrueba(t, configConRutas(t))
+	falso.falloEn = map[string]falloFalso{
+		"GET /config/": {estado: http.StatusOK, cuerpo: `"ni idea"`},
+	}
+
+	err := caddy.publicarRutaAntesDelRespaldo(rutaDeApp("app", "app.juanrz24.dev", "127.0.0.1:1"))
+	if err == nil {
+		t.Fatal("una config que no es un objeto deberia dar error")
+	}
+	if !strings.Contains(err.Error(), "no es un objeto JSON") {
+		t.Errorf("error = %q, deberia decir que la config no es un objeto", err)
+	}
+}
+
+// Una config null (Caddy sin nada cargado) no es un error: se crea el servidor.
+func TestPublicarRutaConConfigNull(t *testing.T) {
+	falso, caddy := caddyDePrueba(t, nil)
+	caddy.avisos = io.Discard
+
+	if err := caddy.publicarRutaAntesDelRespaldo(
+		rutaDeApp("app", "app.juanrz24.dev", "127.0.0.1:49213")); err != nil {
+		t.Fatalf("una config null deberia poder arrancarse: %v", err)
+	}
+	if ids := falso.ids(t); len(ids) != 1 || ids[0] != "mh-app" {
+		t.Errorf("ids = %v, se esperaba [mh-app]", ids)
+	}
+}
+
+// Si la publicacion falla, el contenedor queda arriba: las lineas clave=valor
+// se devuelven igualmente (ejecutarDeploy las saca por stderr) y el id COMPLETO
+// va en el error, para que quien limpie no tenga que hacer docker ps.
+func TestDesplegarImagenDaLasLineasSiFallaLaPublicacion(t *testing.T) {
+	const idCompleto = "4f1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b"
+	d := &dockerFalso{salidaInspect: `{"8080/tcp":{}}`, idCreado: idCompleto}
+	d.instalar(t)
+
+	lineas, err := desplegarImagen("mh/app:abc", "app", "app.juanrz24.dev", opcionesDePrueba(),
+		func(rutaCaddy) error { return errors.New("Caddy rechazo la ruta (400 Bad Request): nope") })
+	if err == nil {
+		t.Fatal("un fallo al publicar deberia dar error")
+	}
+
+	// El id completo, no el corto: con el corto hay que ir a buscarlo.
+	if !strings.Contains(err.Error(), idCompleto) {
+		t.Errorf("error = %q, deberia llevar el id completo %s", err, idCompleto)
+	}
+	for _, trozo := range []string{"app.juanrz24.dev", "docker rm -f", "nope"} {
+		if !strings.Contains(err.Error(), trozo) {
+			t.Errorf("error = %q, deberia contener %q", err, trozo)
+		}
+	}
+
+	// Y las lineas vienen igual, con el contenedor que quedo arriba.
+	if len(lineas) == 0 {
+		t.Fatal("sin lineas, del contenedor huerfano no queda rastro parseable")
+	}
+	juntas := strings.Join(lineas, "\n")
+	for _, trozo := range []string{"container_id=" + idCompleto, "host=app.juanrz24.dev", "address=127.0.0.1:"} {
+		if !strings.Contains(juntas, trozo) {
+			t.Errorf("lineas = %q, deberian contener %q", juntas, trozo)
+		}
 	}
 }
