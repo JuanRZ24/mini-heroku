@@ -336,6 +336,58 @@ func TestDecidirPuertoContenedor(t *testing.T) {
 		}
 	})
 
+	t.Run("la bandera respeta el protocolo declarado", func(t *testing.T) {
+		mixto := []puertoExpuesto{
+			{numero: 53, protocolo: "udp"},
+			{numero: 8080, protocolo: "tcp"},
+		}
+		// --port 53 sobre una imagen que declara 53/udp tiene que publicar
+		// udp: con tcp no habria nada escuchando dentro.
+		p, err := decidirPuertoContenedor(mixto, 53, true)
+		if err != nil {
+			t.Fatalf("error inesperado: %v", err)
+		}
+		if p.numero != 53 || p.protocolo != "udp" {
+			t.Errorf("p = %v, se esperaba 53/udp", p)
+		}
+
+		p, err = decidirPuertoContenedor(mixto, 8080, true)
+		if err != nil {
+			t.Fatalf("error inesperado: %v", err)
+		}
+		if p.numero != 8080 || p.protocolo != "tcp" {
+			t.Errorf("p = %v, se esperaba 8080/tcp", p)
+		}
+	})
+
+	t.Run("sin declaracion que case, tcp por defecto", func(t *testing.T) {
+		for _, expuestos := range [][]puertoExpuesto{nil, uno, varios} {
+			p, err := decidirPuertoContenedor(expuestos, 3000, true)
+			if err != nil {
+				t.Fatalf("error inesperado: %v", err)
+			}
+			if p.numero != 3000 || p.protocolo != "tcp" {
+				t.Errorf("p = %v, se esperaba 3000/tcp", p)
+			}
+		}
+	})
+
+	t.Run("mismo numero en varios protocolos, no adivina", func(t *testing.T) {
+		ambiguo := []puertoExpuesto{
+			{numero: 8080, protocolo: "tcp"},
+			{numero: 8080, protocolo: "udp"},
+		}
+		_, err := decidirPuertoContenedor(ambiguo, 8080, true)
+		if err == nil {
+			t.Fatal("se esperaba un error, no elegir un protocolo a dedo")
+		}
+		for _, p := range ambiguo {
+			if !strings.Contains(err.Error(), p.String()) {
+				t.Errorf("error = %q, deberia nombrar %v", err, p)
+			}
+		}
+	})
+
 	t.Run("bandera 0 explicita no cae al EXPOSE", func(t *testing.T) {
 		if _, err := decidirPuertoContenedor(uno, 0, true); err == nil {
 			t.Fatal("un --port 0 explicito deberia fallar, no usar el EXPOSE")

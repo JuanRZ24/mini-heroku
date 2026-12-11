@@ -277,7 +277,7 @@ func decidirPuertoContenedor(expuestos []puertoExpuesto, puertoFlag int, puertoD
 		if !puertoValido(puertoFlag) {
 			return puertoExpuesto{}, fmt.Errorf("--port %d esta fuera de rango (1-65535)", puertoFlag)
 		}
-		return puertoExpuesto{numero: puertoFlag, protocolo: "tcp"}, nil
+		return protocoloDelPuertoDado(expuestos, puertoFlag)
 	}
 
 	switch len(expuestos) {
@@ -294,6 +294,36 @@ func decidirPuertoContenedor(expuestos []puertoExpuesto, puertoFlag int, puertoD
 		return puertoExpuesto{}, fmt.Errorf(
 			"la imagen declara varios EXPOSE (%s): pasa --port <puerto> para elegir uno",
 			strings.Join(nombres, ", "))
+	}
+}
+
+// protocoloDelPuertoDado respeta el protocolo que la imagen declara para el
+// puerto que pide --port: si la imagen expone 53/udp, `--port 53` tiene que
+// publicar udp y no tcp. Si ninguna declaracion casa, se usa tcp, que es lo
+// que asume Docker; y si el mismo numero esta declarado en varios protocolos
+// se falla, porque elegir uno seria adivinar.
+func protocoloDelPuertoDado(expuestos []puertoExpuesto, puerto int) (puertoExpuesto, error) {
+	var casan []puertoExpuesto
+	for _, p := range expuestos {
+		if p.numero == puerto {
+			casan = append(casan, p)
+		}
+	}
+
+	switch len(casan) {
+	case 1:
+		return casan[0], nil
+	case 0:
+		return puertoExpuesto{numero: puerto, protocolo: "tcp"}, nil
+	default:
+		nombres := make([]string, 0, len(casan))
+		for _, p := range casan {
+			nombres = append(nombres, p.String())
+		}
+		return puertoExpuesto{}, fmt.Errorf(
+			"la imagen declara el puerto %d en varios protocolos (%s): "+
+				"no se puede elegir uno sin adivinar",
+			puerto, strings.Join(nombres, ", "))
 	}
 }
 
