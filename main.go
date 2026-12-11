@@ -41,10 +41,11 @@ func main() {
 }
 
 func ejecutarDeploy(args []string) error {
-	repo, puertoFlag, err := parsearDeploy(args)
+	opciones, err := parsearDeploy(args)
 	if err != nil {
 		return err
 	}
+	repo := opciones.repo
 
 	ruta, err := os.MkdirTemp("", "mh-*")
 	if err != nil {
@@ -84,7 +85,7 @@ func ejecutarDeploy(args []string) error {
 	if err != nil {
 		return err
 	}
-	puertoContenedor, err := decidirPuertoContenedor(expuestos, puertoFlag)
+	puertoContenedor, err := decidirPuertoContenedor(expuestos, opciones.puerto, opciones.puertoDado)
 	if err != nil {
 		return err
 	}
@@ -94,7 +95,7 @@ func ejecutarDeploy(args []string) error {
 		intentosArranque,
 		puertoLibre,
 		func(puertoHost int) (string, error) {
-			return dockerRun(imagen, puertoHost, puertoContenedor)
+			return dockerCrearYArrancar(imagen, puertoHost, puertoContenedor)
 		},
 	)
 	if err != nil {
@@ -111,11 +112,21 @@ func ejecutarDeploy(args []string) error {
 	return nil
 }
 
+// opcionesDeploy son los argumentos ya parseados de `mh deploy`.
+type opcionesDeploy struct {
+	repo string
+	// puerto es el valor de --port, y puertoDado dice si la bandera venia.
+	// Hacen falta los dos para distinguir `--port 0`, que es invalido, de no
+	// pasar la bandera, que deja decidir al EXPOSE de la imagen.
+	puerto     int
+	puertoDado bool
+}
+
 // parsearDeploy lee los argumentos de `mh deploy`. El paquete flag deja de
 // parsear en el primer posicional, asi que alternamos entre parsear banderas y
 // consumir un posicional; de ese modo funcionan los dos ordenes:
 // `mh deploy --port 8080 repo` y `mh deploy repo --port 8080`.
-func parsearDeploy(args []string) (repo string, puerto int, err error) {
+func parsearDeploy(args []string) (opcionesDeploy, error) {
 	fs := flag.NewFlagSet("deploy", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	puertoFlag := fs.Int("port", 0, "puerto que escucha la app dentro del contenedor")
@@ -124,7 +135,7 @@ func parsearDeploy(args []string) (repo string, puerto int, err error) {
 	resto := args
 	for len(resto) > 0 {
 		if err := fs.Parse(resto); err != nil {
-			return "", 0, fmt.Errorf("argumentos invalidos: %w", err)
+			return opcionesDeploy{}, fmt.Errorf("argumentos invalidos: %w", err)
 		}
 		resto = fs.Args()
 		if len(resto) == 0 {
@@ -134,20 +145,31 @@ func parsearDeploy(args []string) (repo string, puerto int, err error) {
 		resto = resto[1:]
 	}
 
+	// fs.Visit solo recorre las banderas que se pasaron de verdad, asi que es
+	// lo que separa `--port 0` de la ausencia de --port.
+	puertoDado := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "port" {
+			puertoDado = true
+		}
+	})
+
 	switch len(posicionales) {
 	case 0:
-		return "", 0, errors.New("falta el repo: uso `mh deploy [--port <puerto>] <repo>`")
+		return opcionesDeploy{}, errors.New("falta el repo: uso `mh deploy [--port <puerto>] <repo>`")
 	case 1:
 	default:
-		return "", 0, fmt.Errorf("se esperaba un solo repo, llegaron %d: %s",
+		return opcionesDeploy{}, fmt.Errorf("se esperaba un solo repo, llegaron %d: %s",
 			len(posicionales), strings.Join(posicionales, " "))
 	}
 
-	if *puertoFlag != 0 && !puertoValido(*puertoFlag) {
-		return "", 0, fmt.Errorf("--port %d esta fuera de rango (1-65535)", *puertoFlag)
+	// Un --port invalido se rechaza aqui, antes de clonar y construir, para no
+	// gastar un build entero en un deploy que ya no puede salir bien.
+	if puertoDado && !puertoValido(*puertoFlag) {
+		return opcionesDeploy{}, fmt.Errorf("--port %d esta fuera de rango (1-65535)", *puertoFlag)
 	}
 
-	return posicionales[0], *puertoFlag, nil
+	return opcionesDeploy{repo: posicionales[0], puerto: *puertoFlag, puertoDado: puertoDado}, nil
 }
 
 func puertoValido(p int) bool {
@@ -250,8 +272,8 @@ func parsearClavePuerto(clave string) (puertoExpuesto, error) {
 // --port explicito siempre gana; si no, vale el EXPOSE cuando declara
 // exactamente uno; con ninguno o con varios se falla pidiendo --port en vez
 // de adivinar.
-func decidirPuertoContenedor(expuestos []puertoExpuesto, puertoFlag int) (puertoExpuesto, error) {
-	if puertoFlag != 0 {
+func decidirPuertoContenedor(expuestos []puertoExpuesto, puertoFlag int, puertoDado bool) (puertoExpuesto, error) {
+	if puertoDado {
 		if !puertoValido(puertoFlag) {
 			return puertoExpuesto{}, fmt.Errorf("--port %d esta fuera de rango (1-65535)", puertoFlag)
 		}
@@ -321,25 +343,46 @@ func arrancarConReintentos(
 		ultimo = err
 	}
 
-	return "", 0, fmt.Errorf("no se pudo arrancar el contenedor en %d intentos, "+
-		"el puerto del host se ocupo cada vez: %w", intentos, ultimo)
+	return "", 0, fmt.Errorf("no se pudo publicar el puerto del host en %d intentos, "+
+		"se ocupo cada vez; el ultimo error fue: %w", intentos, ultimo)
+}
+
+// marcasPuertoOcupado son los textos con los que Docker dice que no pudo coger
+// el puerto del host. "ports are not available" es el mensaje generico de
+// publicacion de Windows y tambien sale cuando el puerto esta prohibido por
+// permisos, asi que solo cuenta si no viene con una marca de permisos.
+var marcasPuertoOcupado = []string{
+	"port is already allocated",
+	"address already in use",
+	"only one usage of each socket address",
+	"ports are not available",
+}
+
+// marcasSinPermiso son fallos de permisos al publicar: el puerto no esta
+// ocupado, reintentar con otro no arregla nada y hace falta que lo mire una
+// persona, asi que el error sale tal cual en vez de dar cinco vueltas.
+var marcasSinPermiso = []string{
+	"forbidden by its access permissions",
+	"permission denied",
+	"access is denied",
+	"operation not permitted",
 }
 
 // esPuertoOcupado reconoce el error de Docker cuando el puerto del host ya
-// esta cogido; cualquier otro fallo no se reintenta.
+// esta cogido; cualquier otro fallo, los de permisos incluidos, no se
+// reintenta.
 func esPuertoOcupado(err error) bool {
 	if err == nil {
 		return false
 	}
 	texto := strings.ToLower(err.Error())
-	marcas := []string{
-		"port is already allocated",
-		"address already in use",
-		"only one usage of each socket address",
-		"bind for 127.0.0.1",
-		"ports are not available",
+
+	for _, m := range marcasSinPermiso {
+		if strings.Contains(texto, m) {
+			return false
+		}
 	}
-	for _, m := range marcas {
+	for _, m := range marcasPuertoOcupado {
 		if strings.Contains(texto, m) {
 			return true
 		}
@@ -347,26 +390,69 @@ func esPuertoOcupado(err error) bool {
 	return false
 }
 
-// dockerRun arranca el contenedor en segundo plano publicando el puerto solo
-// en loopback: nunca 0.0.0.0 ni todas las interfaces, al exterior se sale por
-// Caddy (MH-14/MH-15). No espera a que el proceso de dentro escuche: eso es
-// MH-17.
-func dockerRun(imagen string, puertoHost int, puertoContenedor puertoExpuesto) (string, error) {
-	publicacion := fmt.Sprintf("127.0.0.1:%d:%d/%s",
+// especificacionPublicacion arma el argumento de -p: el puerto se publica solo
+// en loopback, nunca en 0.0.0.0 ni en todas las interfaces, porque al exterior
+// se sale por Caddy (MH-14/MH-15).
+func especificacionPublicacion(puertoHost int, puertoContenedor puertoExpuesto) string {
+	return fmt.Sprintf("127.0.0.1:%d:%d/%s",
 		puertoHost, puertoContenedor.numero, puertoContenedor.protocolo)
+}
 
-	cmd := exec.Command("docker", "run", "-d", "-p", publicacion, imagen)
+// idCorto acorta un id de contenedor para los mensajes, como hace Docker.
+func idCorto(id string) string {
+	if len(id) > 12 {
+		return id[:12]
+	}
+	return id
+}
+
+// dockerCrearYArrancar deja el contenedor corriendo en segundo plano. Va en dos
+// pasos, create y start, en vez de un `docker run -d`: el choque de puertos
+// salta al arrancar, y `docker run -d` no imprime el id cuando el arranque
+// falla, asi que sin el id no se podria borrar el contenedor que queda creado y
+// muerto. No espera a que el proceso de dentro escuche: eso es MH-17.
+func dockerCrearYArrancar(imagen string, puertoHost int, puertoContenedor puertoExpuesto) (string, error) {
+	publicacion := especificacionPublicacion(puertoHost, puertoContenedor)
+
+	id, err := dockerSalida("create", "-p", publicacion, imagen)
+	if err != nil {
+		return "", fmt.Errorf("docker create -p %s fallo: %w", publicacion, err)
+	}
+	if id == "" {
+		return "", fmt.Errorf("docker create -p %s no devolvio el id del contenedor", publicacion)
+	}
+
+	if _, err := dockerSalida("start", id); err != nil {
+		// El contenedor existe aunque no haya arrancado: si no se borra, cada
+		// reintento deja uno muerto por ahi.
+		if errBorrado := dockerBorrar(id); errBorrado != nil {
+			return "", fmt.Errorf("docker start %s fallo: %w (y no se pudo borrar el contenedor: %v)",
+				idCorto(id), err, errBorrado)
+		}
+		return "", fmt.Errorf("docker start con -p %s fallo: %w", publicacion, err)
+	}
+
+	return id, nil
+}
+
+// dockerSalida corre docker y devuelve su stdout. El stderr va dentro del error
+// para que esPuertoOcupado pueda leer el motivo.
+func dockerSalida(args ...string) (string, error) {
+	cmd := exec.Command("docker", args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("docker run -p %s fallo: %w: %s",
-			publicacion, err, strings.TrimSpace(stderr.String()))
+		texto := strings.TrimSpace(stderr.String())
+		if texto == "" {
+			return "", err
+		}
+		return "", fmt.Errorf("%w: %s", err, texto)
 	}
+	return strings.TrimSpace(stdout.String()), nil
+}
 
-	id := strings.TrimSpace(stdout.String())
-	if id == "" {
-		return "", fmt.Errorf("docker run -p %s no devolvio el id del contenedor", publicacion)
-	}
-	return id, nil
+func dockerBorrar(id string) error {
+	_, err := dockerSalida("rm", "-f", id)
+	return err
 }

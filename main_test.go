@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -12,66 +13,77 @@ import (
 
 func TestParsearDeploy(t *testing.T) {
 	casos := []struct {
-		nombre string
-		args   []string
-		repo   string
-		puerto int
+		nombre     string
+		args       []string
+		repo       string
+		puerto     int
+		puertoDado bool
 	}{
 		{
-			nombre: "solo repo",
-			args:   []string{"https://github.com/juanrz24/app.git"},
-			repo:   "https://github.com/juanrz24/app.git",
-			puerto: 0,
+			nombre:     "solo repo",
+			args:       []string{"https://github.com/juanrz24/app.git"},
+			repo:       "https://github.com/juanrz24/app.git",
+			puerto:     0,
+			puertoDado: false,
 		},
 		{
-			nombre: "bandera antes del repo",
-			args:   []string{"--port", "8080", "https://github.com/juanrz24/app.git"},
-			repo:   "https://github.com/juanrz24/app.git",
-			puerto: 8080,
+			nombre:     "bandera antes del repo",
+			args:       []string{"--port", "8080", "https://github.com/juanrz24/app.git"},
+			repo:       "https://github.com/juanrz24/app.git",
+			puerto:     8080,
+			puertoDado: true,
 		},
 		{
-			nombre: "bandera despues del repo",
-			args:   []string{"https://github.com/juanrz24/app.git", "--port", "8080"},
-			repo:   "https://github.com/juanrz24/app.git",
-			puerto: 8080,
+			nombre:     "bandera despues del repo",
+			args:       []string{"https://github.com/juanrz24/app.git", "--port", "8080"},
+			repo:       "https://github.com/juanrz24/app.git",
+			puerto:     8080,
+			puertoDado: true,
 		},
 		{
-			nombre: "bandera con igual antes del repo",
-			args:   []string{"--port=3000", "app"},
-			repo:   "app",
-			puerto: 3000,
+			nombre:     "bandera con igual antes del repo",
+			args:       []string{"--port=3000", "app"},
+			repo:       "app",
+			puerto:     3000,
+			puertoDado: true,
 		},
 		{
-			nombre: "bandera con igual despues del repo",
-			args:   []string{"app", "--port=3000"},
-			repo:   "app",
-			puerto: 3000,
+			nombre:     "bandera con igual despues del repo",
+			args:       []string{"app", "--port=3000"},
+			repo:       "app",
+			puerto:     3000,
+			puertoDado: true,
 		},
 		{
-			nombre: "una sola raya tambien vale",
-			args:   []string{"app", "-port", "9000"},
-			repo:   "app",
-			puerto: 9000,
+			nombre:     "una sola raya tambien vale",
+			args:       []string{"app", "-port", "9000"},
+			repo:       "app",
+			puerto:     9000,
+			puertoDado: true,
 		},
 		{
-			nombre: "puerto limite alto",
-			args:   []string{"app", "--port", "65535"},
-			repo:   "app",
-			puerto: 65535,
+			nombre:     "puerto limite alto",
+			args:       []string{"app", "--port", "65535"},
+			repo:       "app",
+			puerto:     65535,
+			puertoDado: true,
 		},
 	}
 
 	for _, c := range casos {
 		t.Run(c.nombre, func(t *testing.T) {
-			repo, puerto, err := parsearDeploy(c.args)
+			o, err := parsearDeploy(c.args)
 			if err != nil {
 				t.Fatalf("parsearDeploy(%q) dio error: %v", c.args, err)
 			}
-			if repo != c.repo {
-				t.Errorf("repo = %q, se esperaba %q", repo, c.repo)
+			if o.repo != c.repo {
+				t.Errorf("repo = %q, se esperaba %q", o.repo, c.repo)
 			}
-			if puerto != c.puerto {
-				t.Errorf("puerto = %d, se esperaba %d", puerto, c.puerto)
+			if o.puerto != c.puerto {
+				t.Errorf("puerto = %d, se esperaba %d", o.puerto, c.puerto)
+			}
+			if o.puertoDado != c.puertoDado {
+				t.Errorf("puertoDado = %v, se esperaba %v", o.puertoDado, c.puertoDado)
 			}
 		})
 	}
@@ -118,11 +130,23 @@ func TestParsearDeployErrores(t *testing.T) {
 			args:     []string{"app", "--port", "-1"},
 			contiene: "fuera de rango",
 		},
+		{
+			// 0 es el valor por defecto de la bandera, pero pasarlo a mano es
+			// invalido: no puede colarse como "no me pasaron --port".
+			nombre:   "puerto cero explicito",
+			args:     []string{"app", "--port", "0"},
+			contiene: "fuera de rango",
+		},
+		{
+			nombre:   "puerto cero explicito con igual",
+			args:     []string{"--port=0", "app"},
+			contiene: "fuera de rango",
+		},
 	}
 
 	for _, c := range casos {
 		t.Run(c.nombre, func(t *testing.T) {
-			_, _, err := parsearDeploy(c.args)
+			_, err := parsearDeploy(c.args)
 			if err == nil {
 				t.Fatalf("parsearDeploy(%q) no dio error", c.args)
 			}
@@ -136,7 +160,7 @@ func TestParsearDeployErrores(t *testing.T) {
 // Una bandera desconocida no se puede ignorar en silencio: ese fue el tropiezo
 // original con el paquete flag.
 func TestParsearDeployNoIgnoraBanderaDetrasDelRepo(t *testing.T) {
-	if _, _, err := parsearDeploy([]string{"app", "--desconocida"}); err == nil {
+	if _, err := parsearDeploy([]string{"app", "--desconocida"}); err == nil {
 		t.Fatal("una bandera desconocida detras del repo deberia fallar, no ignorarse")
 	}
 }
@@ -241,7 +265,7 @@ func TestDecidirPuertoContenedor(t *testing.T) {
 	}
 
 	t.Run("uno expuesto, sin bandera", func(t *testing.T) {
-		p, err := decidirPuertoContenedor(uno, 0)
+		p, err := decidirPuertoContenedor(uno, 0, false)
 		if err != nil {
 			t.Fatalf("error inesperado: %v", err)
 		}
@@ -251,7 +275,7 @@ func TestDecidirPuertoContenedor(t *testing.T) {
 	})
 
 	t.Run("ninguno expuesto, con bandera", func(t *testing.T) {
-		p, err := decidirPuertoContenedor(nil, 3000)
+		p, err := decidirPuertoContenedor(nil, 3000, true)
 		if err != nil {
 			t.Fatalf("error inesperado: %v", err)
 		}
@@ -261,7 +285,7 @@ func TestDecidirPuertoContenedor(t *testing.T) {
 	})
 
 	t.Run("ninguno expuesto, sin bandera, pide --port", func(t *testing.T) {
-		_, err := decidirPuertoContenedor(nil, 0)
+		_, err := decidirPuertoContenedor(nil, 0, false)
 		if err == nil {
 			t.Fatal("se esperaba un error")
 		}
@@ -271,7 +295,7 @@ func TestDecidirPuertoContenedor(t *testing.T) {
 	})
 
 	t.Run("varios expuestos, sin bandera, pide --port sin adivinar", func(t *testing.T) {
-		_, err := decidirPuertoContenedor(varios, 0)
+		_, err := decidirPuertoContenedor(varios, 0, false)
 		if err == nil {
 			t.Fatal("se esperaba un error, no adivinar un puerto")
 		}
@@ -287,7 +311,7 @@ func TestDecidirPuertoContenedor(t *testing.T) {
 	})
 
 	t.Run("la bandera gana al EXPOSE unico", func(t *testing.T) {
-		p, err := decidirPuertoContenedor(uno, 3000)
+		p, err := decidirPuertoContenedor(uno, 3000, true)
 		if err != nil {
 			t.Fatalf("error inesperado: %v", err)
 		}
@@ -297,7 +321,7 @@ func TestDecidirPuertoContenedor(t *testing.T) {
 	})
 
 	t.Run("la bandera gana a varios EXPOSE", func(t *testing.T) {
-		p, err := decidirPuertoContenedor(varios, 9090)
+		p, err := decidirPuertoContenedor(varios, 9090, true)
 		if err != nil {
 			t.Fatalf("error inesperado: %v", err)
 		}
@@ -307,29 +331,65 @@ func TestDecidirPuertoContenedor(t *testing.T) {
 	})
 
 	t.Run("bandera fuera de rango", func(t *testing.T) {
-		if _, err := decidirPuertoContenedor(uno, 70000); err == nil {
+		if _, err := decidirPuertoContenedor(uno, 70000, true); err == nil {
 			t.Fatal("se esperaba un error por puerto fuera de rango")
+		}
+	})
+
+	t.Run("bandera 0 explicita no cae al EXPOSE", func(t *testing.T) {
+		if _, err := decidirPuertoContenedor(uno, 0, true); err == nil {
+			t.Fatal("un --port 0 explicito deberia fallar, no usar el EXPOSE")
 		}
 	})
 }
 
 // --- MH-13: eleccion de puerto libre ------------------------------------
 
-func TestPuertoLibre(t *testing.T) {
-	puerto, err := puertoLibre()
-	if err != nil {
-		t.Fatalf("puertoLibre() dio error: %v", err)
+// esDireccionEnUso dice si el fallo de net.Listen es "la direccion ya esta en
+// uso". No vale con errors.Is(err, syscall.EADDRINUSE) a secas: en Windows el
+// errno que llega es WSAEADDRINUSE (10048) y no coincide con syscall.EADDRINUSE,
+// asi que se comprueban los dos y el test vale igual en Windows y en Linux.
+const wsaEAddrInUse = syscall.Errno(10048)
+
+func esDireccionEnUso(err error) bool {
+	if errors.Is(err, syscall.EADDRINUSE) {
+		return true
 	}
-	if !puertoValido(puerto) {
-		t.Fatalf("puertoLibre() = %d, fuera de rango", puerto)
+	var errno syscall.Errno
+	return errors.As(err, &errno) && errno == wsaEAddrInUse
+}
+
+func TestPuertoLibre(t *testing.T) {
+	// puertoLibre suelta el puerto antes de devolverlo, asi que otro proceso
+	// puede cogerlo justo antes de que lo reusemos aqui. Esa carrera no es un
+	// fallo del helper: se reintenta un numero acotado de veces y solo se
+	// tolera "direccion en uso"; cualquier otro error corta el test.
+	const intentos = 10
+
+	var ultimo error
+	for i := 0; i < intentos; i++ {
+		puerto, err := puertoLibre()
+		if err != nil {
+			t.Fatalf("puertoLibre() dio error: %v", err)
+		}
+		if !puertoValido(puerto) {
+			t.Fatalf("puertoLibre() = %d, fuera de rango", puerto)
+		}
+
+		// Lo ha soltado: se puede volver a escuchar en el mismo puerto.
+		l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", puerto))
+		if err == nil {
+			l.Close()
+			return
+		}
+		if !esDireccionEnUso(err) {
+			t.Fatalf("el puerto %d no se pudo reusar: %v", puerto, err)
+		}
+		ultimo = err
 	}
 
-	// Lo ha soltado: se puede volver a escuchar en el mismo puerto.
-	l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", puerto))
-	if err != nil {
-		t.Fatalf("el puerto %d no quedo libre: %v", puerto, err)
-	}
-	l.Close()
+	t.Fatalf("puertoLibre() devolvio un puerto ya cogido en %d intentos seguidos; el ultimo error fue: %v",
+		intentos, ultimo)
 }
 
 func TestPuertoLibreSoloLoopback(t *testing.T) {
@@ -462,10 +522,17 @@ func TestEsPuertoOcupado(t *testing.T) {
 		}
 	}
 
+	// Un fallo de permisos al publicar no es un puerto ocupado: reintentar con
+	// otro puerto no lo arregla y el mensaje final no debe decir "se ocupo".
 	otros := []string{
 		"docker: no such image",
 		"Cannot connect to the Docker daemon",
 		"",
+		"Ports are not available: exposing port TCP 127.0.0.1:40000 -> 0.0.0.0:0: " +
+			"listen tcp 127.0.0.1:40000: bind: An attempt was made to access a socket " +
+			"in a way forbidden by its access permissions.",
+		"Error response from daemon: driver failed programming external connectivity: permission denied",
+		"bind: operation not permitted",
 	}
 	for _, texto := range otros {
 		if esPuertoOcupado(errors.New(texto)) {
@@ -491,6 +558,63 @@ func TestNombreImagen(t *testing.T) {
 	for _, c := range casos {
 		if got := nombreImagen(c.repo, c.sha); got != c.esperado {
 			t.Errorf("nombreImagen(%q, %q) = %q, se esperaba %q", c.repo, c.sha, got, c.esperado)
+		}
+	}
+}
+
+func TestArrancarConReintentosNoReintentaSinPermiso(t *testing.T) {
+	intentos := 0
+	_, _, err := arrancarConReintentos(5,
+		func() (int, error) { return 40000, nil },
+		func(p int) (string, error) {
+			intentos++
+			return "", errors.New("Ports are not available: exposing port TCP 127.0.0.1:40000 -> 0.0.0.0:0: " +
+				"listen tcp 127.0.0.1:40000: bind: An attempt was made to access a socket " +
+				"in a way forbidden by its access permissions.")
+		},
+	)
+	if err == nil {
+		t.Fatal("se esperaba un error")
+	}
+	if intentos != 1 {
+		t.Errorf("intentos = %d, un fallo de permisos no se reintenta", intentos)
+	}
+	if strings.Contains(err.Error(), "se ocupo cada vez") {
+		t.Errorf("error = %q, no deberia decir que el puerto se ocupo", err)
+	}
+}
+
+func TestEspecificacionPublicacionSoloLoopback(t *testing.T) {
+	casos := []struct {
+		puertoHost int
+		contenedor puertoExpuesto
+		esperado   string
+	}{
+		{49213, puertoExpuesto{numero: 8080, protocolo: "tcp"}, "127.0.0.1:49213:8080/tcp"},
+		{51000, puertoExpuesto{numero: 53, protocolo: "udp"}, "127.0.0.1:51000:53/udp"},
+	}
+	for _, c := range casos {
+		got := especificacionPublicacion(c.puertoHost, c.contenedor)
+		if got != c.esperado {
+			t.Errorf("especificacionPublicacion(%d, %v) = %q, se esperaba %q",
+				c.puertoHost, c.contenedor, got, c.esperado)
+		}
+		// Nunca se publica en todas las interfaces: al exterior se sale por Caddy.
+		if strings.HasPrefix(got, "0.0.0.0") || !strings.HasPrefix(got, "127.0.0.1:") {
+			t.Errorf("especificacionPublicacion dio %q, debe publicar solo en loopback", got)
+		}
+	}
+}
+
+func TestIdCorto(t *testing.T) {
+	casos := map[string]string{
+		"4f1b2c3d4e5f6a7b8c9d0e1f": "4f1b2c3d4e5f",
+		"abc":                      "abc",
+		"":                         "",
+	}
+	for entrada, esperado := range casos {
+		if got := idCorto(entrada); got != esperado {
+			t.Errorf("idCorto(%q) = %q, se esperaba %q", entrada, got, esperado)
 		}
 	}
 }
