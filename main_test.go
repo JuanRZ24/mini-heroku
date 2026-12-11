@@ -2,14 +2,19 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
+	"unicode/utf8"
 )
 
 // --- MH-12: parseo de --port en los dos ordenes --------------------------
@@ -892,7 +897,8 @@ func TestLineasSalida(t *testing.T) {
 
 	for _, c := range casos {
 		t.Run(c.nombre, func(t *testing.T) {
-			lineas := lineasSalida("mh/app:9f2c1ab", "4f1b2c3d4e5f6a7b", 49213, c.contenedor)
+			lineas := lineasSalida("mh/app:9f2c1ab", "4f1b2c3d4e5f6a7b", 49213, c.contenedor,
+				"app.juanrz24.dev")
 
 			// Formato clave=valor, una por linea, parseable sin esfuerzo.
 			valores := map[string]string{}
@@ -917,6 +923,8 @@ func TestLineasSalida(t *testing.T) {
 				"container_port": fmt.Sprintf("%d", c.contenedor.numero),
 				"protocol":       c.protocolo,
 				"address":        "127.0.0.1:49213",
+				"host":           "app.juanrz24.dev",
+				"url":            "https://app.juanrz24.dev",
 			}
 			if len(valores) != len(esperado) {
 				t.Errorf("claves = %v, se esperaban %d", valores, len(esperado))
@@ -932,8 +940,8 @@ func TestLineasSalida(t *testing.T) {
 
 // Sin protocol, MH-15 no puede distinguir container_port=53 tcp de udp.
 func TestLineasSalidaDistingueProtocolo(t *testing.T) {
-	tcp := strings.Join(lineasSalida("i", "id", 1, puertoExpuesto{numero: 53, protocolo: "tcp"}), "\n")
-	udp := strings.Join(lineasSalida("i", "id", 1, puertoExpuesto{numero: 53, protocolo: "udp"}), "\n")
+	tcp := strings.Join(lineasSalida("i", "id", 1, puertoExpuesto{numero: 53, protocolo: "tcp"}, "h"), "\n")
+	udp := strings.Join(lineasSalida("i", "id", 1, puertoExpuesto{numero: 53, protocolo: "udp"}, "h"), "\n")
 	if tcp == udp {
 		t.Error("la salida de 53/tcp y 53/udp es identica: falta protocol=")
 	}
@@ -1014,6 +1022,10 @@ type dockerFalso struct {
 	errCreate error
 	errStart  error
 	errRemove error
+	// salidaInspect y errInspect contestan al `docker image inspect` con el
+	// que leerPuertosExpuestos lee el EXPOSE de la imagen.
+	salidaInspect string
+	errInspect    error
 	// fallosStart hace que los primeros N `start` fallen con errStart y los
 	// siguientes salgan bien, para ejercitar los reintentos. Si se deja en 0,
 	// errStart hace fallar todos los `start`.
@@ -1034,6 +1046,13 @@ func (d *dockerFalso) correr(args ...string) (string, error) {
 	d.llamadas = append(d.llamadas, args)
 
 	switch args[0] {
+	case "image":
+		// docker image inspect --format {{json .Config.ExposedPorts}}
+		if d.errInspect != nil {
+			return "", d.errInspect
+		}
+		return d.salidaInspect, nil
+
 	case "create":
 		if d.errCreate != nil {
 			return "", d.errCreate
@@ -1244,5 +1263,784 @@ func TestArrancarConReintentosSobreLaSecuenciaReal(t *testing.T) {
 	}
 	if rms != 2 {
 		t.Errorf("rm = %d, se esperaban 2: un borrado por intento fallido", rms)
+	}
+}
+
+// --- MH-14: cliente de la API admin de Caddy -----------------------------
+
+// caddyFalso imita la parte de la API admin de Caddy que toca este PR: un
+// array de rutas sobre el que un POST ANADE AL FINAL y un PUT sobre un indice
+// INSERTA en esa posicion. Modelar las dos semanticas, y no solo contestar
+// 200, es lo que deja que el test note el orden resultante y, con el, si se
+// hubiera elegido el verbo equivocado.
+type caddyFalso struct {
+	rutas      []rutaCaddy
+	peticiones []peticionFalsa
+	// estado y cuerpo, si estado no es 0, hacen que se contesten tal cual,
+	// para probar los errores con cuerpo.
+	estado int
+	cuerpo string
+}
+
+type peticionFalsa struct {
+	metodo string
+	ruta   string
+	tipo   string
+	cuerpo string
+}
+
+const rutasDeSrv0 = "/config/apps/http/servers/" + servidorCaddy + "/routes"
+
+func (c *caddyFalso) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	crudo, _ := io.ReadAll(r.Body)
+	c.peticiones = append(c.peticiones, peticionFalsa{
+		metodo: r.Method,
+		ruta:   r.URL.Path,
+		tipo:   r.Header.Get("Content-Type"),
+		cuerpo: string(crudo),
+	})
+
+	if c.estado != 0 {
+		w.WriteHeader(c.estado)
+		_, _ = io.WriteString(w, c.cuerpo)
+		return
+	}
+
+	if !strings.HasPrefix(r.URL.Path, rutasDeSrv0) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"error":"unknown config path"}`)
+		return
+	}
+	resto := strings.TrimPrefix(r.URL.Path, rutasDeSrv0)
+
+	var ruta rutaCaddy
+	if err := json.Unmarshal(crudo, &ruta); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprintf(w, `{"error":%q}`, "json decode: "+err.Error())
+		return
+	}
+
+	switch {
+	case r.Method == http.MethodPost && resto == "":
+		// POST sobre el array: al final.
+		c.rutas = append(c.rutas, ruta)
+
+	case r.Method == http.MethodPut && strings.HasPrefix(resto, "/"):
+		// PUT sobre un indice: inserta ahi y empuja el resto.
+		i, err := strconv.Atoi(strings.TrimPrefix(resto, "/"))
+		if err != nil || i < 0 || i > len(c.rutas) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":"invalid array index"}`)
+			return
+		}
+		c.rutas = append(c.rutas, rutaCaddy{})
+		copy(c.rutas[i+1:], c.rutas[i:])
+		c.rutas[i] = ruta
+
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		_, _ = io.WriteString(w, `{"error":"method not allowed"}`)
+		return
+	}
+
+	w.WriteHeader(http.StatusOK)
+}
+
+func (c *caddyFalso) ids() []string {
+	var ids []string
+	for _, r := range c.rutas {
+		ids = append(ids, r.ID)
+	}
+	return ids
+}
+
+// caddyDePrueba levanta el Caddy falso y devuelve un cliente apuntado a el. La
+// direccion sale del propio httptest.Server: el cliente no sabe que no esta
+// hablando con Caddy.
+func caddyDePrueba(t *testing.T, iniciales ...rutaCaddy) (*caddyFalso, clienteCaddy) {
+	t.Helper()
+	falso := &caddyFalso{rutas: iniciales}
+	srv := httptest.NewServer(falso)
+	t.Cleanup(srv.Close)
+	return falso, nuevoClienteCaddy(strings.TrimPrefix(srv.URL, "http://"))
+}
+
+// rutaRespaldoDePrueba imita el respaldo 404 de MH-16, que no entra en este PR:
+// coincide con cualquier host y vive al final del array. Es lo que hace que el
+// orden importe, asi que el test la pone para comprobar que la ruta de la app
+// queda DELANTE de ella.
+func rutaRespaldoDePrueba() rutaCaddy {
+	return rutaCaddy{
+		ID:     "mh-respaldo-404",
+		Handle: []manejadorCaddy{{Handler: "static_response"}},
+	}
+}
+
+func TestPublicarRutaUsaPutSobreElIndiceCero(t *testing.T) {
+	falso, caddy := caddyDePrueba(t)
+
+	if err := caddy.publicarRutaAntesDelRespaldo(rutaDeApp("app", "app.juanrz24.dev", "127.0.0.1:49213")); err != nil {
+		t.Fatalf("publicarRutaAntesDelRespaldo dio error: %v", err)
+	}
+
+	if len(falso.peticiones) != 1 {
+		t.Fatalf("peticiones = %d, se esperaba 1: %+v", len(falso.peticiones), falso.peticiones)
+	}
+	p := falso.peticiones[0]
+
+	// PUT sobre un indice inserta; POST sobre el array anade al final, detras
+	// del respaldo, y entonces todo contesta 404.
+	if p.metodo != http.MethodPut {
+		t.Errorf("metodo = %s, se esperaba PUT (POST anadiria al final, detras del respaldo)", p.metodo)
+	}
+	if quiero := rutasDeSrv0 + "/0"; p.ruta != quiero {
+		t.Errorf("ruta = %s, se esperaba %s", p.ruta, quiero)
+	}
+	if !strings.Contains(p.tipo, "application/json") {
+		t.Errorf("Content-Type = %q, se esperaba application/json", p.tipo)
+	}
+}
+
+// El test del tropiezo: con PUT la ruta de la app queda delante del respaldo;
+// con POST quedaria detras y el respaldo se tragaria el trafico.
+func TestPublicarRutaQuedaDelanteDelRespaldo(t *testing.T) {
+	t.Run("put inserta delante", func(t *testing.T) {
+		falso, caddy := caddyDePrueba(t, rutaRespaldoDePrueba())
+
+		if err := caddy.publicarRutaAntesDelRespaldo(
+			rutaDeApp("tareas", "tareas.juanrz24.dev", "127.0.0.1:49213")); err != nil {
+			t.Fatalf("publicarRutaAntesDelRespaldo dio error: %v", err)
+		}
+
+		ids := falso.ids()
+		quiero := []string{"mh-tareas", "mh-respaldo-404"}
+		if len(ids) != len(quiero) || ids[0] != quiero[0] || ids[1] != quiero[1] {
+			t.Fatalf("orden = %v, se esperaba %v: la ruta de la app tiene que ir ANTES del respaldo", ids, quiero)
+		}
+	})
+
+	t.Run("post dejaria la app detras del respaldo", func(t *testing.T) {
+		// No se llama al cliente: se hace el POST a mano sobre el mismo falso
+		// para dejar escrito en un test por que el verbo no es POST.
+		falso, caddy := caddyDePrueba(t, rutaRespaldoDePrueba())
+
+		cuerpo, err := json.Marshal(rutaDeApp("tareas", "tareas.juanrz24.dev", "127.0.0.1:49213"))
+		if err != nil {
+			t.Fatalf("Marshal dio error: %v", err)
+		}
+		resp, err := http.Post(caddy.base()+rutasDeSrv0, "application/json", bytes.NewReader(cuerpo))
+		if err != nil {
+			t.Fatalf("POST dio error: %v", err)
+		}
+		defer resp.Body.Close()
+
+		ids := falso.ids()
+		if len(ids) != 2 || ids[0] != "mh-respaldo-404" {
+			t.Fatalf("orden = %v, con POST se esperaba el respaldo delante", ids)
+		}
+	})
+}
+
+func TestPublicarRutaPropagaElMotivoDelCuerpoJSON(t *testing.T) {
+	falso, caddy := caddyDePrueba(t)
+	falso.estado = http.StatusBadRequest
+	falso.cuerpo = `{"error":"loading new config: http.handlers.reverse_proxy: invalid dial address"}`
+
+	err := caddy.publicarRutaAntesDelRespaldo(rutaDeApp("app", "app.juanrz24.dev", "x"))
+	if err == nil {
+		t.Fatal("una respuesta 400 deberia dar error")
+	}
+	// El motivo dice mucho mas que el codigo, asi que tiene que salir.
+	for _, trozo := range []string{"invalid dial address", "400"} {
+		if !strings.Contains(err.Error(), trozo) {
+			t.Errorf("error = %q, deberia contener %q", err, trozo)
+		}
+	}
+}
+
+func TestPublicarRutaConCuerpoQueNoEsElJSONEsperado(t *testing.T) {
+	casos := []struct {
+		nombre    string
+		estado    int
+		cuerpo    string
+		contiene  string
+		noContien string
+	}{
+		{
+			nombre:   "html",
+			estado:   http.StatusBadGateway,
+			cuerpo:   "<html><body>502 Bad Gateway</body></html>",
+			contiene: "502 Bad Gateway",
+		},
+		{
+			nombre:   "texto plano multilinea",
+			estado:   http.StatusInternalServerError,
+			cuerpo:   "algo\nse\trompio\n",
+			contiene: "algo se rompio",
+		},
+		{
+			nombre:   "json pero sin campo error",
+			estado:   http.StatusBadRequest,
+			cuerpo:   `{"motivo":"otra forma"}`,
+			contiene: "otra forma",
+		},
+		{
+			nombre:   "json con error vacio",
+			estado:   http.StatusBadRequest,
+			cuerpo:   `{"error":"   "}`,
+			contiene: "400",
+		},
+		{
+			nombre:   "cuerpo vacio",
+			estado:   http.StatusConflict,
+			cuerpo:   "",
+			contiene: "sin dar motivo",
+		},
+	}
+
+	for _, c := range casos {
+		t.Run(c.nombre, func(t *testing.T) {
+			falso, caddy := caddyDePrueba(t)
+			falso.estado = c.estado
+			falso.cuerpo = c.cuerpo
+
+			// Lo que no puede pasar es caerse por un cuerpo inesperado.
+			err := caddy.publicarRutaAntesDelRespaldo(rutaDeApp("app", "app.juanrz24.dev", "127.0.0.1:1"))
+			if err == nil {
+				t.Fatalf("estado %d deberia dar error", c.estado)
+			}
+			if !strings.Contains(err.Error(), c.contiene) {
+				t.Errorf("error = %q, deberia contener %q", err, c.contiene)
+			}
+		})
+	}
+}
+
+// Un cuerpo enorme no se mete entero en el mensaje de error.
+func TestPublicarRutaAcotaElCuerpoDelError(t *testing.T) {
+	falso, caddy := caddyDePrueba(t)
+	falso.estado = http.StatusInternalServerError
+	falso.cuerpo = strings.Repeat("x", 50_000)
+
+	err := caddy.publicarRutaAntesDelRespaldo(rutaDeApp("app", "app.juanrz24.dev", "127.0.0.1:1"))
+	if err == nil {
+		t.Fatal("un 500 deberia dar error")
+	}
+	if len(err.Error()) > maxCuerpoError+300 {
+		t.Errorf("el mensaje mide %d bytes: el cuerpo tendria que venir acotado", len(err.Error()))
+	}
+	if !strings.Contains(err.Error(), "cortado") {
+		t.Errorf("error = %q, deberia marcar que el cuerpo se corto", err)
+	}
+}
+
+// Un cuerpo con bytes que no son UTF-8 valido tampoco puede tirar nada abajo.
+func TestEnUnaLineaNoRompeRunesAlCortar(t *testing.T) {
+	// Un rune de 3 bytes para que el corte en maxCuerpoError (512) caiga en
+	// medio de uno y haya que retroceder.
+	largo := enUnaLinea(strings.Repeat("€", maxCuerpoError))
+	if !strings.HasSuffix(largo, "... (cortado)") {
+		t.Fatalf("enUnaLinea no corto: %q", largo)
+	}
+	if !utf8.ValidString(largo) {
+		t.Error("enUnaLinea dejo un rune a medias")
+	}
+}
+
+// transporteRoto hace fallar cualquier peticion, para probar que el fallo de
+// red se propaga nombrando la direccion de la API.
+type transporteRoto struct{}
+
+func (transporteRoto) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("en esta maquina no hay Caddy")
+}
+
+// clienteHTTP es variable de paquete justo para esto: sustituirla y no
+// necesitar Caddy.
+func TestClienteHTTPEsSustituible(t *testing.T) {
+	anterior := clienteHTTP
+	clienteHTTP = &http.Client{Transport: transporteRoto{}}
+	t.Cleanup(func() { clienteHTTP = anterior })
+
+	caddy := nuevoClienteCaddy("caddy.interno:2019")
+	err := caddy.publicarRutaAntesDelRespaldo(rutaDeApp("app", "app.juanrz24.dev", "127.0.0.1:1"))
+	if err == nil {
+		t.Fatal("sin red deberia dar error")
+	}
+	for _, trozo := range []string{"caddy.interno:2019", "no hay Caddy"} {
+		if !strings.Contains(err.Error(), trozo) {
+			t.Errorf("error = %q, deberia contener %q", err, trozo)
+		}
+	}
+}
+
+func TestBaseDelClienteCaddy(t *testing.T) {
+	casos := []struct{ admin, base string }{
+		{"localhost:2019", "http://localhost:2019"},
+		{"http://localhost:2019", "http://localhost:2019"},
+		{"http://localhost:2019/", "http://localhost:2019"},
+		{"https://caddy.interno:2019", "https://caddy.interno:2019"},
+		{"", "http://" + adminCaddyPorDefecto},
+		{"   ", "http://" + adminCaddyPorDefecto},
+	}
+
+	for _, c := range casos {
+		t.Run(c.admin, func(t *testing.T) {
+			if b := nuevoClienteCaddy(c.admin).base(); b != c.base {
+				t.Errorf("base() = %q, se esperaba %q", b, c.base)
+			}
+		})
+	}
+}
+
+// --- MH-14: la direccion de la API, por bandera o por entorno ------------
+
+// limpiarEntornoMH deja las tres variables sin poner, para que el entorno de
+// quien corra los tests no cambie el resultado.
+func limpiarEntornoMH(t *testing.T) {
+	t.Helper()
+	for _, v := range []string{envAdminCaddy, envDominioBase, envHostsReservados} {
+		t.Setenv(v, "")
+	}
+}
+
+func TestAjustesDeBanderaOEntorno(t *testing.T) {
+	casos := []struct {
+		nombre      string
+		entorno     map[string]string
+		args        []string
+		admin       string
+		dominio     string
+		reservados  []string
+		compararRes bool
+	}{
+		{
+			nombre:      "por defecto",
+			args:        []string{"app"},
+			admin:       "localhost:2019",
+			dominio:     "juanrz24.dev",
+			reservados:  hostsReservadosPorDefecto,
+			compararRes: true,
+		},
+		{
+			nombre:  "de la bandera",
+			args:    []string{"--caddy-admin", "homelab:2019", "--base-domain", "ejemplo.test", "app"},
+			admin:   "homelab:2019",
+			dominio: "ejemplo.test",
+		},
+		{
+			nombre:  "de la variable de entorno",
+			entorno: map[string]string{envAdminCaddy: "entorno:2019", envDominioBase: "entorno.test"},
+			args:    []string{"app"},
+			admin:   "entorno:2019",
+			dominio: "entorno.test",
+		},
+		{
+			nombre:  "la bandera gana a la variable",
+			entorno: map[string]string{envAdminCaddy: "entorno:2019", envDominioBase: "entorno.test"},
+			args:    []string{"--caddy-admin", "bandera:2019", "--base-domain", "bandera.test", "app"},
+			admin:   "bandera:2019",
+			dominio: "bandera.test",
+		},
+		{
+			nombre:  "variable vacia es como no puesta",
+			entorno: map[string]string{envAdminCaddy: "  "},
+			args:    []string{"app"},
+			admin:   "localhost:2019",
+			dominio: "juanrz24.dev",
+		},
+		{
+			nombre:      "reservados de la bandera",
+			args:        []string{"--reserved-hosts", "uno.test, dos.test ,,", "app"},
+			admin:       "localhost:2019",
+			dominio:     "juanrz24.dev",
+			reservados:  []string{"uno.test", "dos.test"},
+			compararRes: true,
+		},
+		{
+			nombre:      "reservados de la variable",
+			entorno:     map[string]string{envHostsReservados: "SOLO.TEST"},
+			args:        []string{"app"},
+			admin:       "localhost:2019",
+			dominio:     "juanrz24.dev",
+			reservados:  []string{"solo.test"},
+			compararRes: true,
+		},
+		{
+			nombre:      "reservados vaciados a proposito",
+			args:        []string{"--reserved-hosts", "", "app"},
+			admin:       "localhost:2019",
+			dominio:     "juanrz24.dev",
+			reservados:  nil,
+			compararRes: true,
+		},
+		{
+			nombre:      "la bandera de reservados gana a la variable",
+			entorno:     map[string]string{envHostsReservados: "entorno.test"},
+			args:        []string{"--reserved-hosts", "bandera.test", "app"},
+			admin:       "localhost:2019",
+			dominio:     "juanrz24.dev",
+			reservados:  []string{"bandera.test"},
+			compararRes: true,
+		},
+	}
+
+	for _, c := range casos {
+		t.Run(c.nombre, func(t *testing.T) {
+			limpiarEntornoMH(t)
+			for k, v := range c.entorno {
+				t.Setenv(k, v)
+			}
+
+			o, err := parsearDeploy(c.args)
+			if err != nil {
+				t.Fatalf("parsearDeploy(%q) dio error: %v", c.args, err)
+			}
+			if o.adminCaddy != c.admin {
+				t.Errorf("adminCaddy = %q, se esperaba %q", o.adminCaddy, c.admin)
+			}
+			if o.dominioBase != c.dominio {
+				t.Errorf("dominioBase = %q, se esperaba %q", o.dominioBase, c.dominio)
+			}
+			if c.compararRes && strings.Join(o.hostsReservados, ",") != strings.Join(c.reservados, ",") {
+				t.Errorf("hostsReservados = %v, se esperaba %v", o.hostsReservados, c.reservados)
+			}
+		})
+	}
+}
+
+func TestAjustesVaciosEnLaBanderaSeRechazan(t *testing.T) {
+	for _, args := range [][]string{
+		{"--caddy-admin", "", "app"},
+		{"--base-domain", "  ", "app"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			limpiarEntornoMH(t)
+			if _, err := parsearDeploy(args); err == nil {
+				t.Fatalf("parsearDeploy(%q) no dio error", args)
+			}
+		})
+	}
+}
+
+// --- MH-15: host, nombres reservados y @id -------------------------------
+
+func TestHostDeAppEsDeUnSoloNivel(t *testing.T) {
+	casos := []struct {
+		app, base, host string
+	}{
+		{"orbit", "juanrz24.dev", "orbit.juanrz24.dev"},
+		{"ORBIT", "JuanRZ24.dev", "orbit.juanrz24.dev"},
+		{"mi-app", "ejemplo.test", "mi-app.ejemplo.test"},
+	}
+
+	for _, c := range casos {
+		t.Run(c.host, func(t *testing.T) {
+			host := hostDeApp(c.app, c.base)
+			if host != c.host {
+				t.Errorf("hostDeApp(%q, %q) = %q, se esperaba %q", c.app, c.base, host, c.host)
+			}
+			// El aplanado es el cambio de diseno: el Universal SSL de
+			// Cloudflare no cubre un comodin de segundo nivel.
+			if strings.Contains(host, ".apps.") {
+				t.Errorf("host = %q: el hostname tiene que ser de un solo nivel, sin apps.", host)
+			}
+			if n := strings.Count(host, "."); n != strings.Count(c.base, ".")+1 {
+				t.Errorf("host = %q: se esperaba una sola etiqueta delante del dominio base", host)
+			}
+		})
+	}
+}
+
+func TestHostsReservadosPorDefecto(t *testing.T) {
+	// orbit y el sitio de nginx ya estan en uso en el homelab.
+	for _, host := range []string{"orbit.juanrz24.dev", "juanrz24.dev"} {
+		encontrado := false
+		for _, r := range hostsReservadosPorDefecto {
+			if r == host {
+				encontrado = true
+			}
+		}
+		if !encontrado {
+			t.Errorf("hostsReservadosPorDefecto = %v, deberia incluir %q", hostsReservadosPorDefecto, host)
+		}
+	}
+}
+
+func TestComprobarHostReservado(t *testing.T) {
+	reservados := []string{"orbit.juanrz24.dev", "juanrz24.dev"}
+
+	if err := comprobarHostReservado("nueva.juanrz24.dev", reservados); err != nil {
+		t.Errorf("un host libre no deberia dar error: %v", err)
+	}
+
+	err := comprobarHostReservado("orbit.juanrz24.dev", reservados)
+	if err == nil {
+		t.Fatal("un host reservado deberia dar error")
+	}
+	// El mensaje tiene que decir el host y que esta reservado.
+	for _, trozo := range []string{"orbit.juanrz24.dev", "reservado"} {
+		if !strings.Contains(err.Error(), trozo) {
+			t.Errorf("error = %q, deberia contener %q", err, trozo)
+		}
+	}
+
+	// Las mayusculas no son una forma de colarse.
+	if err := comprobarHostReservado("ORBIT.juanrz24.dev", reservados); err == nil {
+		t.Error("el reservado tendria que comprobarse sin mirar mayusculas")
+	}
+}
+
+// La colision se comprueba antes de clonar: si llegara al clone, el error
+// hablaria de git y no del host reservado.
+func TestRechazaHostReservadoAntesDeClonar(t *testing.T) {
+	limpiarEntornoMH(t)
+	d := &dockerFalso{idCreado: "no-deberia-crearse"}
+	d.instalar(t)
+
+	err := ejecutarDeploy([]string{"orbit"})
+	if err == nil {
+		t.Fatal("un nombre reservado deberia fallar")
+	}
+	if !strings.Contains(err.Error(), "reservado") {
+		t.Fatalf("error = %q: se esperaba el fallo por host reservado, no %q", err, err.Error())
+	}
+	if strings.Contains(err.Error(), "clonar") {
+		t.Errorf("error = %q: se clono antes de comprobar el host reservado", err)
+	}
+	if len(d.llamadas) != 0 {
+		t.Errorf("hubo llamadas a docker: %v", d.verbos())
+	}
+}
+
+func TestRutaDeAppLlevaElId(t *testing.T) {
+	ruta := rutaDeApp("tareas", "tareas.juanrz24.dev", "127.0.0.1:49213")
+
+	// El @id es lo que permitira direccionar la ruta sin saber su posicion:
+	// es la pieza de la que depende MH-19.
+	if ruta.ID != "mh-tareas" {
+		t.Errorf("ID = %q, se esperaba mh-tareas", ruta.ID)
+	}
+
+	crudo, err := json.Marshal(ruta)
+	if err != nil {
+		t.Fatalf("Marshal dio error: %v", err)
+	}
+	var mapa map[string]json.RawMessage
+	if err := json.Unmarshal(crudo, &mapa); err != nil {
+		t.Fatalf("Unmarshal dio error: %v", err)
+	}
+	// La clave tiene que ser exactamente @id, que es como la llama Caddy.
+	if _, hay := mapa["@id"]; !hay {
+		t.Errorf("la ruta serializada no lleva @id: %s", crudo)
+	}
+	if string(mapa["@id"]) != `"mh-tareas"` {
+		t.Errorf("@id = %s, se esperaba \"mh-tareas\"", mapa["@id"])
+	}
+}
+
+func TestRutaDeAppApuntaAlHostYAlLoopback(t *testing.T) {
+	ruta := rutaDeApp("tareas", "tareas.juanrz24.dev", direccionLoopback(49213))
+
+	if len(ruta.Match) != 1 || len(ruta.Match[0].Host) != 1 ||
+		ruta.Match[0].Host[0] != "tareas.juanrz24.dev" {
+		t.Fatalf("match = %+v, se esperaba el host tareas.juanrz24.dev", ruta.Match)
+	}
+	if len(ruta.Handle) != 1 || ruta.Handle[0].Handler != "reverse_proxy" {
+		t.Fatalf("handle = %+v, se esperaba un reverse_proxy", ruta.Handle)
+	}
+	if len(ruta.Handle[0].Upstreams) != 1 || ruta.Handle[0].Upstreams[0].Dial != "127.0.0.1:49213" {
+		t.Fatalf("upstreams = %+v, se esperaba 127.0.0.1:49213", ruta.Handle[0].Upstreams)
+	}
+	// terminal corta la evaluacion, para que el respaldo de MH-16 no se mire
+	// ya para este host.
+	if !ruta.Terminal {
+		t.Error("la ruta deberia ser terminal")
+	}
+}
+
+func TestComprobarProtocoloRuteable(t *testing.T) {
+	if err := comprobarProtocoloRuteable(puertoExpuesto{numero: 8080, protocolo: "tcp"}); err != nil {
+		t.Errorf("tcp deberia valer: %v", err)
+	}
+
+	err := comprobarProtocoloRuteable(puertoExpuesto{numero: 53, protocolo: "udp"})
+	if err == nil {
+		t.Fatal("udp no se puede rutear por HTTP: deberia dar error")
+	}
+	// El mensaje tiene que nombrar la limitacion con nombre propio, para que
+	// se lea como un limite del proxy y no como un dato mal escrito.
+	for _, trozo := range []string{"53/udp", "HTTP", "tcp"} {
+		if !strings.Contains(err.Error(), trozo) {
+			t.Errorf("error = %q, deberia contener %q", err, trozo)
+		}
+	}
+	if strings.Contains(strings.ToLower(err.Error()), "protocolo invalido") {
+		t.Errorf("error = %q: no es un dato invalido, es una limitacion del proxy", err)
+	}
+}
+
+func TestComprobarNombreApp(t *testing.T) {
+	for _, app := range []string{"app", "mi-app", "app2", "a"} {
+		if err := comprobarNombreApp(app); err != nil {
+			t.Errorf("comprobarNombreApp(%q) dio error: %v", app, err)
+		}
+	}
+	for _, app := range []string{"", "mi_app", "-app", "app-", "app.otra", strings.Repeat("a", 64)} {
+		if err := comprobarNombreApp(app); err == nil {
+			t.Errorf("comprobarNombreApp(%q) no dio error", app)
+		}
+	}
+}
+
+// El nombre de la app y la etiqueta de la imagen salen del mismo sitio, para
+// que no puedan acabar llamandose distinto.
+func TestNombreAppYNombreImagenCoinciden(t *testing.T) {
+	casos := []struct{ repo, app string }{
+		{"https://github.com/juanrz24/orbit.git", "orbit"},
+		{"https://github.com/juanrz24/Orbit", "orbit"},
+		{"/ruta/local/mi-app", "mi-app"},
+	}
+
+	for _, c := range casos {
+		t.Run(c.repo, func(t *testing.T) {
+			if app := nombreApp(c.repo); app != c.app {
+				t.Errorf("nombreApp(%q) = %q, se esperaba %q", c.repo, app, c.app)
+			}
+			if quiero := "mh/" + c.app + ":abc"; nombreImagen(c.repo, "abc") != quiero {
+				t.Errorf("nombreImagen = %q, se esperaba %q", nombreImagen(c.repo, "abc"), quiero)
+			}
+		})
+	}
+}
+
+// --- MH-15: la secuencia de desplegarImagen ------------------------------
+
+func opcionesDePrueba() opcionesDeploy {
+	return opcionesDeploy{
+		repo:            "app",
+		adminCaddy:      adminCaddyPorDefecto,
+		dominioBase:     dominioBasePorDefecto,
+		hostsReservados: hostsReservadosPorDefecto,
+	}
+}
+
+func TestDesplegarImagenPublicaLaRuta(t *testing.T) {
+	d := &dockerFalso{salidaInspect: `{"8080/tcp":{}}`, idCreado: "4f1b2c3d4e5f6a7b"}
+	d.instalar(t)
+
+	var publicada rutaCaddy
+	lineas, err := desplegarImagen("mh/app:abc", "app", "app.juanrz24.dev", opcionesDePrueba(),
+		func(r rutaCaddy) error { publicada = r; return nil })
+	if err != nil {
+		t.Fatalf("desplegarImagen dio error: %v", err)
+	}
+
+	if verbos := strings.Join(d.verbos(), ","); verbos != "image,create,start" {
+		t.Errorf("verbos = %s, se esperaba image,create,start", verbos)
+	}
+
+	valores := map[string]string{}
+	for _, l := range lineas {
+		clave, valor, _ := strings.Cut(l, "=")
+		valores[clave] = valor
+	}
+
+	// El upstream sale del mismo puerto que imprime MH-13, no de otro camino.
+	if dial := publicada.Handle[0].Upstreams[0].Dial; dial != valores["address"] {
+		t.Errorf("dial = %q, se esperaba el address= de la salida (%q)", dial, valores["address"])
+	}
+	if valores["host"] != "app.juanrz24.dev" || valores["url"] != "https://app.juanrz24.dev" {
+		t.Errorf("host/url = %q/%q, se esperaba app.juanrz24.dev", valores["host"], valores["url"])
+	}
+	if publicada.Match[0].Host[0] != valores["host"] {
+		t.Errorf("la ruta publica %q y la salida dice %q", publicada.Match[0].Host[0], valores["host"])
+	}
+	if publicada.ID != "mh-app" {
+		t.Errorf("@id = %q, se esperaba mh-app", publicada.ID)
+	}
+	// El -p del create tiene que llevar el mismo puerto del host.
+	if !strings.Contains(strings.Join(d.llamadas[1], " "), valores["address"]+":8080/tcp") {
+		t.Errorf("docker create = %v, se esperaba publicar %s:8080/tcp", d.llamadas[1], valores["address"])
+	}
+}
+
+// El rechazo del protocolo cae justo despues de la inspeccion y antes de
+// create y start: no se deja un contenedor arriba que nadie va a rutear.
+func TestDesplegarImagenUdpNoCreaContenedor(t *testing.T) {
+	d := &dockerFalso{salidaInspect: `{"53/udp":{}}`, idCreado: "no-deberia-crearse"}
+	d.instalar(t)
+
+	publicadas := 0
+	_, err := desplegarImagen("mh/dns:abc", "dns", "dns.juanrz24.dev", opcionesDePrueba(),
+		func(rutaCaddy) error { publicadas++; return nil })
+	if err == nil {
+		t.Fatal("una imagen que solo expone udp deberia fallar")
+	}
+	for _, trozo := range []string{"53/udp", "HTTP", "tcp"} {
+		if !strings.Contains(err.Error(), trozo) {
+			t.Errorf("error = %q, deberia contener %q", err, trozo)
+		}
+	}
+
+	for _, verbo := range d.verbos() {
+		if verbo == "create" || verbo == "start" {
+			t.Errorf("se llamo a docker %s: no tendria que haber contenedor", verbo)
+		}
+	}
+	if publicadas != 0 {
+		t.Error("no se tendria que haber intentado publicar la ruta")
+	}
+}
+
+// MH-13 sigue sabiendo publicar udp en loopback: la capacidad no se toca, lo
+// unico que se rechaza es la ruta de Caddy.
+func TestArrancarUdpSigueFuncionando(t *testing.T) {
+	d := &dockerFalso{idCreado: "abc123"}
+	d.instalar(t)
+
+	udp := puertoExpuesto{numero: 53, protocolo: "udp"}
+	if _, err := dockerCrearYArrancar("mh/dns:abc", 49213, udp); err != nil {
+		t.Fatalf("dockerCrearYArrancar con udp dio error: %v", err)
+	}
+	if quiero := "127.0.0.1:49213:53/udp"; especificacionPublicacion(49213, udp) != quiero {
+		t.Errorf("especificacionPublicacion = %q, se esperaba %q",
+			especificacionPublicacion(49213, udp), quiero)
+	}
+}
+
+// Si la ruta no se publica, el contenedor ya esta arriba: el id tiene que
+// salir en el error para que se pueda encontrar.
+func TestDesplegarImagenNombraElContenedorSiFallaLaPublicacion(t *testing.T) {
+	d := &dockerFalso{salidaInspect: `{"8080/tcp":{}}`, idCreado: "4f1b2c3d4e5f6a7bffff"}
+	d.instalar(t)
+
+	_, err := desplegarImagen("mh/app:abc", "app", "app.juanrz24.dev", opcionesDePrueba(),
+		func(rutaCaddy) error { return errors.New("Caddy rechazo la ruta (400 Bad Request): nope") })
+	if err == nil {
+		t.Fatal("un fallo al publicar deberia dar error")
+	}
+	for _, trozo := range []string{"4f1b2c3d4e5f", "app.juanrz24.dev", "nope"} {
+		if !strings.Contains(err.Error(), trozo) {
+			t.Errorf("error = %q, deberia contener %q", err, trozo)
+		}
+	}
+}
+
+// El cliente de verdad contra el Caddy falso, por la misma puerta que usa el
+// deploy: la ruta acaba delante del respaldo.
+func TestDesplegarImagenContraCaddyFalso(t *testing.T) {
+	d := &dockerFalso{salidaInspect: `{"3000/tcp":{}}`, idCreado: "abcdef123456"}
+	d.instalar(t)
+	falso, caddy := caddyDePrueba(t, rutaRespaldoDePrueba())
+
+	if _, err := desplegarImagen("mh/app:abc", "app", "app.juanrz24.dev", opcionesDePrueba(),
+		caddy.publicarRutaAntesDelRespaldo); err != nil {
+		t.Fatalf("desplegarImagen dio error: %v", err)
+	}
+
+	ids := falso.ids()
+	if len(ids) != 2 || ids[0] != "mh-app" || ids[1] != "mh-respaldo-404" {
+		t.Fatalf("orden = %v, se esperaba [mh-app mh-respaldo-404]", ids)
 	}
 }
